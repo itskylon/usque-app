@@ -77,11 +77,12 @@ pub(crate) fn tunnel_plan_from_assignment(
             profile.endpoint.port,
         );
     }
-    let mut endpoint = match profile.ip_policy {
+    let ip_policy = profile.endpoint_ip_policy();
+    let mut endpoint = match ip_policy {
         IpPolicy::PreferIpv6 | IpPolicy::Ipv6Only => ipv6,
         IpPolicy::Auto | IpPolicy::PreferIpv4 | IpPolicy::Ipv4Only => ipv4,
     };
-    let mut endpoint_candidates = match profile.ip_policy {
+    let mut endpoint_candidates = match ip_policy {
         IpPolicy::Ipv4Only => vec![ipv4.to_string()],
         IpPolicy::Ipv6Only => vec![ipv6.to_string()],
         IpPolicy::Auto | IpPolicy::PreferIpv4 | IpPolicy::PreferIpv6 => {

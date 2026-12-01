@@ -44,6 +44,33 @@ struct Arguments {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if option_env!("USQUE_MACOS_USE_LOGIN_HOME") == Some("1") {
+        use std::{
+            ffi::{CStr, OsStr},
+            os::unix::ffi::OsStrExt,
+        };
+
+        // The desktop launcher uses a short HOME for its isolated profile and
+        // Unix socket. The Engine gets those paths as arguments, but macOS
+        // Security.framework needs the account's real home to find its Keychain.
+        // SAFETY: no worker threads exist yet. getpwuid's storage remains valid
+        // until the next password database lookup, and set_var copies the path.
+        unsafe {
+            let uid = libc::getuid();
+            if uid != 0 && libc::geteuid() == uid {
+                let account = libc::getpwuid(uid);
+                if account.is_null() || (*account).pw_dir.is_null() {
+                    return Err(std::io::Error::other("login home unavailable").into());
+                }
+                let home = OsStr::from_bytes(CStr::from_ptr((*account).pw_dir).to_bytes());
+                if !std::path::Path::new(home).is_absolute() {
+                    return Err(std::io::Error::other("invalid login home").into());
+                }
+                std::env::set_var("HOME", home);
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         // The privileged Agent authenticates executable mappings and rejects

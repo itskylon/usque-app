@@ -1534,7 +1534,8 @@ async fn connect_happy_eyeballs(
         return connect_automatic_endpoints(profile, identity, transport, protector, telemetry)
             .await;
     }
-    let (preferred, preferred_family, alternate, alternate_family) = match profile.ip_policy {
+    let ip_policy = profile.endpoint_ip_policy();
+    let (preferred, preferred_family, alternate, alternate_family) = match ip_policy {
         IpPolicy::Auto | IpPolicy::PreferIpv6 | IpPolicy::Ipv6Only => (
             profile.endpoint.ipv6_socket(),
             AddressFamily::Ipv6,
@@ -1549,7 +1550,7 @@ async fn connect_happy_eyeballs(
         ),
     };
 
-    let single_family = matches!(profile.ip_policy, IpPolicy::Ipv4Only | IpPolicy::Ipv6Only);
+    let single_family = matches!(ip_policy, IpPolicy::Ipv4Only | IpPolicy::Ipv6Only);
     let preferred_available = protector.endpoint_family_available(preferred);
     let alternate_available = protector.endpoint_family_available(alternate);
     if single_family && preferred_available == Some(false) {
@@ -2306,8 +2307,10 @@ async fn run_initial_transport_supervisor(
 ) {
     let mut connected = initial;
     let mut attempt = 0u32;
-    let mut schedule =
-        reconnect::ReconnectSchedule::new(context.protector.as_ref(), context.profile.ip_policy);
+    let mut schedule = reconnect::ReconnectSchedule::new(
+        context.protector.as_ref(),
+        context.profile.endpoint_ip_policy(),
+    );
     while connected.is_none() {
         let delay = if attempt == 0 {
             Duration::ZERO
@@ -2421,7 +2424,7 @@ async fn run_transport_supervisor(
     let mut reconnect_count = 0u32;
     let mut probe_generation = 0u32;
     let mut reconnect_schedule =
-        reconnect::ReconnectSchedule::new(protector.as_ref(), profile.ip_policy);
+        reconnect::ReconnectSchedule::new(protector.as_ref(), profile.endpoint_ip_policy());
 
     loop {
         active_tunnel.activate_network_quality();

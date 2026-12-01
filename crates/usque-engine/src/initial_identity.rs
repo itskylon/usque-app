@@ -374,6 +374,10 @@ impl ControlService {
         }
         .await;
         if let Err(error) = result {
+            tracing::warn!(
+                error_code = %error.as_structured_error().code,
+                "Initial device registration failed"
+            );
             // Keep the original failure if clearing/deletion already fenced the
             // operation. Never recreate its journal from a late result.
             let _ = self

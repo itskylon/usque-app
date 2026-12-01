@@ -159,7 +159,7 @@ pub fn h3_probe_endpoints(profile: &Profile) -> Vec<SocketAddr> {
             profile.endpoint.ipv6_socket(),
         )
     };
-    match profile.ip_policy {
+    match profile.endpoint_ip_policy() {
         IpPolicy::Ipv4Only => vec![v4],
         IpPolicy::Ipv6Only => vec![v6],
         IpPolicy::PreferIpv4 => vec![v4, v6],

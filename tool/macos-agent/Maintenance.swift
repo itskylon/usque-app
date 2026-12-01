@@ -8,6 +8,7 @@ enum AgentMaintenanceError: String, Error {
 }
 enum AgentOperation: String { case install, repair, recover, uninstall }
 protocol AgentMaintenanceBackend {
+  func repairAlreadyCurrent() -> Bool
   func prepare() throws
   func stopAndRecover() throws
   func stopAndRecoverPrepared() throws
@@ -18,6 +19,7 @@ protocol AgentMaintenanceBackend {
   func restart() throws
 }
 func maintainAgent(_ operation: AgentOperation, backend: AgentMaintenanceBackend) throws {
+  if operation == .repair && backend.repairAlreadyCurrent() { return }
   switch operation {
   case .install, .repair:
     try backend.prepare()
@@ -245,6 +247,24 @@ final class NativeAgentMaintenance: AgentMaintenanceBackend {
     try checkRootPath(directory, directory: true)
     return try ["usque-engine", "usque-agent", "install.json"].map { try hash(directory.appendingPathComponent($0)) }.joined(separator: ":")
   }
+  func repairAlreadyCurrent() -> Bool {
+    // Live clients authenticate against the installed Engine inode. Keep it
+    // when both binaries and the clean service are already current.
+    guard !fm.fileExists(atPath: next.path), !fm.fileExists(atPath: previous.path) else { return false }
+    do {
+      try checkRootPath(agentRoot, directory: true)
+      try checkRootPath(daemonPlist, directory: false)
+      guard try Data(contentsOf: daemonPlist) == launchDaemonConfiguration() else { return false }
+      for (name, bundledPath) in [("usque-engine", "MacOS/usque-engine"), ("usque-agent", "Helpers/usque-agent")] {
+        let installed = agentRoot.appendingPathComponent(name)
+        try checkRootPath(installed, directory: false)
+        guard try hash(installed) == hash(contents.appendingPathComponent(bundledPath)) else { return false }
+        _ = try verifyCode(installed, hardened: true)
+      }
+      _ = try agentCommand(agentRoot.appendingPathComponent("usque-agent").path, ["--readiness"])
+      return true
+    } catch { return false }
+  }
   func prepare() throws {
     guard !fm.fileExists(atPath: next.path), !fm.fileExists(atPath: previous.path) else { throw AgentMaintenanceError.recoveryIncomplete }
     var evidence = Replacement(schema: 2, phase: .preparing, candidate: nil, previous: fm.fileExists(atPath: agentRoot.path) ? try identity(agentRoot) : nil)
@@ -313,6 +333,11 @@ final class NativeAgentMaintenance: AgentMaintenanceBackend {
     let value = try JSONDecoder().decode(Replacement.self, from: data); try value.validate(); return value
   }
   private func save(_ value: Replacement) throws { try value.validate(); let data = try JSONEncoder().encode(value); guard data.count <= 192 * 1024 else { throw fail() }; try durable(data, at: journal) }
+  private func launchDaemonConfiguration() throws -> Data {
+    let agent = agentRoot.appendingPathComponent("usque-agent").path
+    let plist: [String: Any] = ["Label": "com.usque.agent", "ProgramArguments": [agent, "--service"], "RunAtLoad": true, "KeepAlive": true, "UserName": "root", "GroupName": "wheel", "Umask": 0o077, "ProcessType": "Interactive", "ThrottleInterval": 5]
+    return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+  }
   func activate() throws {
     var evidence = try load()
     guard evidence.phase == .prepared, try identity(next) == evidence.candidate else { throw fail() }
@@ -322,8 +347,7 @@ final class NativeAgentMaintenance: AgentMaintenanceBackend {
     let agent = agentRoot.appendingPathComponent("usque-agent").path
     try agentCommand(agent, ["--initialize-state"])
     try agentCommand(agent, ["--validate-only"])
-    let plist: [String: Any] = ["Label": "com.usque.agent", "ProgramArguments": [agent, "--service"], "RunAtLoad": true, "KeepAlive": true, "UserName": "root", "GroupName": "wheel", "Umask": 0o077, "ProcessType": "Interactive", "ThrottleInterval": 5]
-    evidence.appliedPlist = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    evidence.appliedPlist = try launchDaemonConfiguration()
     try save(evidence)
     try durable(evidence.appliedPlist!, at: daemonPlist, mode: 0o644)
     try restart()

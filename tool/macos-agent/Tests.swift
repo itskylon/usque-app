@@ -1,6 +1,8 @@
 import Foundation
 final class FakeMaintenance: AgentMaintenanceBackend {
   var events: [String] = []; var failure: String?
+  var current = false
+  func repairAlreadyCurrent() -> Bool { current }
   func event(_ name: String) throws { events.append(name); if failure == name { throw AgentMaintenanceError.commandFailed } }
   func prepare() throws { try event("prepare") }
   func stopAndRecover() throws { try event("recover") }
@@ -56,6 +58,9 @@ final class FakeMaintenance: AgentMaintenanceBackend {
     let repair = FakeMaintenance(); repair.failure = "recover"
     try maintainAgent(.repair, backend: repair)
     precondition(repair.events == ["prepare", "recover-prepared", "activate", "finish"])
+    let currentRepair = FakeMaintenance(); currentRepair.current = true
+    try maintainAgent(.repair, backend: currentRepair)
+    precondition(currentRepair.events.isEmpty, "a healthy repair must preserve the live Engine's inode")
     let identity = Array(repeating: String(repeating: "a", count: 64), count: 3).joined(separator: ":")
     for phase in [ReplacementPhase.preparing, .prepared, .initializing, .activated, .committed] {
       try Replacement(schema: 2, phase: phase, candidate: identity, previous: identity).validate()

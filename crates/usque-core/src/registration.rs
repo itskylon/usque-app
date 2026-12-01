@@ -942,7 +942,15 @@ fn zero_trust_endpoint(enrollment: &AccountData) -> Result<EndpointSettings, Reg
         parse_endpoint_ipv4(&endpoint.v4).ok_or(RegistrationError::ZeroTrustContractChanged)?;
     let ipv6 =
         parse_endpoint_ipv6(&endpoint.v6).ok_or(RegistrationError::ZeroTrustContractChanged)?;
-    if ipv4.octets()[..3] != [162, 159, 197] || ipv6.segments()[..3] != [0x2606, 0x4700, 0x0102] {
+    let standard_dual_stack =
+        ipv4.octets()[..3] == [162, 159, 197] && ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102];
+    // The authenticated enrollment service can return this IPv4-only ingress.
+    // Keep this exception narrow and retain the enrolled peer's public-key pin.
+    let verified_ipv4_only = crate::config::verified_zero_trust_ipv4_only_ingress() == Some(ipv4)
+        && endpoint.v4.parse::<SocketAddr>().ok()
+            == Some(SocketAddr::new(ipv4.into(), ZERO_TRUST_PORT))
+        && endpoint.v6 == "[::]:0";
+    if !standard_dual_stack && !verified_ipv4_only {
         return Err(RegistrationError::ZeroTrustContractChanged);
     }
     let settings = EndpointSettings {
@@ -1448,6 +1456,53 @@ mod tests {
             parse_zero_trust_callback("example-team", &oversized_outer_whitespace),
             Err(RegistrationError::InvalidZeroTrustCallback)
         ));
+    }
+
+    #[test]
+    fn zero_trust_endpoint_accepts_the_verified_ipv4_only_ingress() {
+        let mut enrolled = enrollment(&MasqueKeyPair::generate());
+        let configured = crate::config::verified_zero_trust_ipv4_only_ingress();
+        let ipv4 = configured.unwrap_or(Ipv4Addr::new(192, 0, 2, 42));
+        let peer = enrolled.config.peers[0].endpoint.as_mut().unwrap();
+        peer.v4 = format!("{ipv4}:443");
+        peer.v6 = "[::]:0".to_owned();
+        if configured.is_none() {
+            assert!(matches!(
+                zero_trust_endpoint(&enrolled),
+                Err(RegistrationError::ZeroTrustContractChanged)
+            ));
+            return;
+        }
+        let endpoint = zero_trust_endpoint(&enrolled).unwrap();
+        assert_eq!(endpoint.ipv4, ipv4);
+        assert!(endpoint.ipv6.is_unspecified());
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.sni, ZERO_TRUST_SNI);
+        let mut profile = crate::Profile {
+            endpoint,
+            ip_policy: crate::IpPolicy::PreferIpv6,
+            ..crate::Profile::default()
+        };
+        assert_eq!(profile.endpoint_ip_policy(), crate::IpPolicy::Ipv4Only);
+        profile.ip_policy = crate::IpPolicy::Ipv6Only;
+        assert!(profile.validate().is_err());
+
+        for (v4, v6) in [
+            (format!("{ipv4}:444"), "[::]:0"),
+            (format!("{ipv4}:443"), "[::]:443"),
+            (
+                format!("{}:443", Ipv4Addr::from(u32::from(ipv4) ^ 1)),
+                "[::]:0",
+            ),
+        ] {
+            let peer = enrolled.config.peers[0].endpoint.as_mut().unwrap();
+            peer.v4 = v4;
+            peer.v6 = v6.to_owned();
+            assert!(matches!(
+                zero_trust_endpoint(&enrolled),
+                Err(RegistrationError::ZeroTrustContractChanged)
+            ));
+        }
     }
 
     #[test]

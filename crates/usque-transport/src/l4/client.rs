@@ -753,7 +753,7 @@ impl Setup {
         }
         let v4 = self.profile.endpoint.ipv4_socket();
         let v6 = self.profile.endpoint.ipv6_socket();
-        let (first, second) = match self.profile.ip_policy {
+        let (first, second) = match self.profile.endpoint_ip_policy() {
             IpPolicy::Ipv4Only => (v4, None),
             IpPolicy::Ipv6Only => (v6, None),
             IpPolicy::PreferIpv4 => (v4, Some(v6)),
