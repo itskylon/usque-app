@@ -110,7 +110,8 @@ pub(crate) fn tunnel_plan_from_assignment(
             }
         }
     }
-    let mut endpoint = match profile.ip_policy {
+    let ip_policy = profile.endpoint_ip_policy();
+    let mut endpoint = match ip_policy {
         IpPolicy::PreferIpv6 | IpPolicy::Ipv6Only => ipv6,
         IpPolicy::Auto | IpPolicy::PreferIpv4 | IpPolicy::Ipv4Only => ipv4,
     };
@@ -121,7 +122,7 @@ pub(crate) fn tunnel_plan_from_assignment(
         // sockets require explicit, generation-scoped DNS/candidate leases.
         vec![ipv4.to_string(), ipv6.to_string()]
     } else {
-        match profile.ip_policy {
+        match ip_policy {
             IpPolicy::Ipv4Only => vec![ipv4.to_string()],
             IpPolicy::Ipv6Only => vec![ipv6.to_string()],
             IpPolicy::Auto | IpPolicy::PreferIpv4 | IpPolicy::PreferIpv6 => {
@@ -307,6 +308,53 @@ pub(crate) fn hostname_policy(
             && profile.transport != usque_core::TransportPolicy::Http3,
         udp: profile.data_plane == usque_core::DataPlaneMode::L4Proxy
             || profile.transport != usque_core::TransportPolicy::Http2,
+    }
+}
+
+#[cfg(test)]
+mod ipv4_only_ingress_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn verified_ipv4_only_ingress_keeps_the_tunnel_dual_stack() {
+        let verified_ingress = option_env!("USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS")
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+            .filter(|address| !address.is_unspecified());
+        let ipv4 = verified_ingress.unwrap_or(Ipv4Addr::new(192, 0, 2, 42));
+        let profile = Profile {
+            endpoint: usque_core::EndpointSettings {
+                selection: usque_core::EndpointSelection::Custom,
+                ipv4,
+                ipv6: Ipv6Addr::UNSPECIFIED,
+                sni: "zt-masque.cloudflareclient.com".into(),
+                ..Default::default()
+            },
+            ip_policy: IpPolicy::PreferIpv6,
+            ..Default::default()
+        };
+        let plan = tunnel_plan_from_assignment(
+            &profile,
+            Ipv4Addr::new(172, 16, 0, 2),
+            "2001:db8::2".parse().unwrap(),
+            &[],
+            true,
+        );
+        let ipv4_endpoint = profile.endpoint.ipv4_socket().to_string();
+        if verified_ingress.is_some() {
+            assert_eq!(plan.endpoint, ipv4_endpoint);
+            assert_eq!(plan.endpoint_candidates, [ipv4_endpoint]);
+        } else {
+            let ipv6_endpoint = profile.endpoint.ipv6_socket().to_string();
+            assert_eq!(plan.endpoint, ipv6_endpoint);
+            assert_eq!(plan.endpoint_candidates, [ipv4_endpoint, ipv6_endpoint]);
+        }
+        assert_eq!(plan.assigned_ipv4, "172.16.0.2/32");
+        assert_eq!(plan.assigned_ipv6, "2001:db8::2/128");
+        assert_eq!(
+            plan.dns_servers,
+            [SPLIT_DNS_IPV4.to_string(), SPLIT_DNS_IPV6.to_string()]
+        );
     }
 }
 

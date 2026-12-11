@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{DEFAULT_PROFILE_ID, EndpointSettings};
+use super::{DEFAULT_PROFILE_ID, EndpointSettings, verified_zero_trust_ipv4_only_ingress};
 
 /// Account-scoped Zero Trust endpoint addresses. Port and SNI remain in
 /// the device-wide network settings. Only registration and legacy recovery
@@ -22,12 +22,13 @@ impl ManagedEndpointIps {
         }
     }
 
-    /// Registration currently accepts only the documented Zero Trust ingress
-    /// address families. Keep the same contract when recovering an older
-    /// schema from its migration backup.
+    /// Apply the registration ingress policy when recovering an older schema
+    /// from its migration backup or deciding whether an address is managed.
     pub fn matches_zero_trust_contract(&self) -> bool {
-        self.ipv4.octets()[..3] == [162, 159, 197]
-            && self.ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102]
+        (self.ipv4.octets()[..3] == [162, 159, 197]
+            && self.ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102])
+            || (Some(self.ipv4) == verified_zero_trust_ipv4_only_ingress()
+                && self.ipv6.is_unspecified())
     }
 }
 

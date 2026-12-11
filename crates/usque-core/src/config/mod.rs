@@ -701,6 +701,16 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Selects the physical ingress family without changing the stored policy.
+    pub fn endpoint_ip_policy(&self) -> IpPolicy {
+        if self.endpoint.has_verified_ipv4_only_zero_trust_ingress()
+            && self.ip_policy != IpPolicy::Ipv6Only
+        {
+            return IpPolicy::Ipv4Only;
+        }
+        self.ip_policy
+    }
+
     pub fn uses_encrypted_warp_dns(&self) -> bool {
         !self.chain_enabled() && self.warp_dns.is_encrypted()
     }
@@ -753,6 +763,11 @@ impl Profile {
                 .map_err(|_| ConfigError::InvalidEndpointSubscription)?;
         }
         self.endpoint.validate()?;
+        if self.endpoint.has_verified_ipv4_only_zero_trust_ingress()
+            && self.ip_policy == IpPolicy::Ipv6Only
+        {
+            return Err(ConfigError::MissingZeroTrustIpv6Endpoint);
+        }
         if self.endpoint.preset_region.is_some()
             && !matches!(self.ip_policy, IpPolicy::Ipv6Only | IpPolicy::PreferIpv6)
         {
@@ -1372,12 +1387,30 @@ impl Default for EndpointSettings {
     }
 }
 
+/// Build-time opt-in for a single IPv4-only ingress verified by the build operator.
+/// Without it, enrollment still requires the standard dual-stack ranges.
+pub(crate) fn verified_zero_trust_ipv4_only_ingress() -> Option<Ipv4Addr> {
+    let ipv4 = option_env!("USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS")?
+        .parse::<Ipv4Addr>()
+        .ok()?;
+    (!ipv4.is_unspecified()).then_some(ipv4)
+}
+
 impl EndpointSettings {
+    fn has_verified_ipv4_only_zero_trust_ingress(&self) -> bool {
+        self.selection == EndpointSelection::Custom
+            && self.subscription_id.is_none()
+            && self.preset_region.is_none()
+            && Some(self.ipv4) == verified_zero_trust_ipv4_only_ingress()
+            && self.ipv6.is_unspecified()
+    }
+
     pub fn is_zero_trust_managed(&self) -> bool {
         self.sni
             .eq_ignore_ascii_case("zt-masque.cloudflareclient.com")
             || self.ipv4.octets()[..3] == [162, 159, 197]
             || self.ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102]
+            || self.has_verified_ipv4_only_zero_trust_ingress()
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1700,6 +1733,8 @@ pub enum ConfigError {
     EndpointPresetRequiresCustom,
     #[error("endpoint presets require IPv6 only or prefer IPv6")]
     EndpointPresetRequiresIpv6,
+    #[error("Zero Trust enrollment did not supply an IPv6 endpoint")]
+    MissingZeroTrustIpv6Endpoint,
     #[error("endpoint presets and endpoint subscriptions are mutually exclusive")]
     EndpointPresetAndSubscriptionConflict,
     #[error("endpoint subscriptions require custom endpoint selection")]

@@ -363,7 +363,7 @@ fn requested_path(profile: &Profile) -> RuntimePath {
             usque_core::Transport::Http3
         },
         endpoint_family: if matches!(
-            profile.ip_policy,
+            profile.endpoint_ip_policy(),
             usque_core::IpPolicy::Ipv6Only | usque_core::IpPolicy::PreferIpv6
         ) {
             usque_core::AddressFamily::Ipv6
