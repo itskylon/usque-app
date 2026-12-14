@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Usque Native">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#254770"/><stop offset=".43" stop-color="#111e40"/><stop offset="1" stop-color="#0a0d26"/>
+    </linearGradient>
+    <radialGradient id="haze" cx=".88" cy="1.1" r=".83">
+      <stop stop-color="#633ace" stop-opacity=".72"/><stop offset="1" stop-color="#4120bc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2=".4" y2="1">
+      <stop stop-color="#cffaff" stop-opacity=".55"/><stop offset=".7" stop-color="#6270d7" stop-opacity=".3"/><stop offset="1" stop-color="#a392ee" stop-opacity=".4"/>
+    </linearGradient>
+    <linearGradient id="loop" x1=".12" y1=".02" x2=".92" y2=".98">
+      <stop stop-color="#a0fff3"/><stop offset=".34" stop-color="#3be0ff"/><stop offset=".74" stop-color="#5988ff"/><stop offset="1" stop-color="#9474ff"/>
+    </linearGradient>
+    <linearGradient id="tail" x1="1" y1="0" x2="0" y2=".95">
+      <stop stop-color="#f1faff"/><stop offset=".46" stop-color="#96b2ff"/><stop offset="1" stop-color="#9461ff"/>
+    </linearGradient>
+    <linearGradient id="wing" x2="1" y2=".3">
+      <stop stop-color="#48ecff"/><stop offset=".62" stop-color="#91ffff"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <path id="base" d="M384 100H640C744 100 797 100 851 143Q924 201 924 337V687Q924 823 851 881C797 924 744 924 640 924H384C280 924 227 924 173 881Q100 823 100 687V337Q100 201 173 143C227 100 280 100 384 100Z"/>
+  </defs>
+  <use href="#base" fill="url(#tile)"/>
+  <use href="#base" fill="url(#haze)" stroke="url(#edge)" stroke-width="5"/>
+  <path fill="url(#loop)" d="M273 348Q273 306 311 289L385 257V536C385 627 433 674 510 674Q616 674 721 572C696 704 607 774 496 774C363 774 273 680 273 546Z"/>
+  <path fill="url(#tail)" d="M637 487Q637 445 675 428L749 396V547C749 683 653 777 515 777C393 777 312 704 286 616C334 675 392 694 450 694C569 694 637 610 637 526Z"/>
+  <path fill="url(#wing)" d="M188 688C211 596 432 446 589 409C558 429 528 450 490 474C349 566 235 658 260 680C276 694 335 688 386 673C288 726 166 753 188 688Z"/>
+  <path transform="translate(6 -43)" fill="#f0ffff" d="M645 210C659 297 681 320 768 334C681 348 659 371 645 458C631 371 609 348 522 334C609 320 631 297 645 210Z"/>
+</svg>

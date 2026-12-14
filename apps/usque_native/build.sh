@@ -1,8 +1,11 @@
 #!/bin/bash
-# No global SDK edits, no dependencies, no account data in the bundle.
+# Build the native client without modifying the SDK or loading account data.
 set -euo pipefail
 cd "$(dirname "$0")"
-src="${USQUE_APP:-/Applications/Usque KnWork 0.4.0.app}/Contents"
+case "${1:-app}" in
+    app|dmg|preview|check) ;;
+    *) echo "Use app, dmg, check or preview" >&2; exit 2 ;;
+esac
 out="${OUTPUT_DIR:-$PWD/build}"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -23,36 +26,67 @@ if [[ -f "$include/module.modulemap" && -f "$include/bridging.modulemap" ]] &&
     fi
 fi
 flags+=(-sdk "${SDKROOT:-$sdk}")
-case "${1:-app}" in
-    check)
-        swiftc "${flags[@]}" -warnings-as-errors -typecheck Sources/*.swift
-        files=()
-        for file in Sources/*.swift; do
-            [[ "$file" == Sources/App.swift ]] || files+=("$file")
-        done
-        swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift -o "$work/integration"
-        "$work/integration" "$src/MacOS/usque-engine"
-        if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
-            swiftc "${flags[@]}" Sources/{Engine,Wire}.swift Tests/Smoke.swift -o "$work/smoke"
-            "$work/smoke" "$USQUE_READ_ONLY_SOCKET"
-        fi
-        exit 0 ;;
-    preview)
-        swiftc "${flags[@]}" -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
-        "$work/render" "$out" "$src/Resources/AppIcon.icns"
-        exit 0 ;;
-    app|dmg) ;;
-    *) echo "Use app, dmg, check or preview" >&2; exit 2 ;;
-esac
+# One vector source for GitHub, the Dock and the in-app sidebar.
+make_icon() {
+    local icons="$work/AppIcon.iconset" size
+    mkdir "$icons"
+    sips -s format png Resources/Usque.svg --out "$work/logo.png" >/dev/null
+    for size in 16 32 128 256 512; do
+        sips -Z "$size" "$work/logo.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+        sips -Z "$((size * 2))" "$work/logo.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$icons" -o "$work/AppIcon.icns"
+}
+
+if [[ "${1:-app}" == preview ]]; then
+    make_icon
+    swiftc "${flags[@]}" -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
+    "$work/render" "$out" "$work/AppIcon.icns"
+    exit 0
+fi
+
+if [[ -n "${USQUE_APP:-}" ]]; then
+    src="$USQUE_APP/Contents"
+else
+    src="$work/native"
+    target="${CARGO_TARGET_DIR:-$PWD/../../target}"
+    export MACOSX_DEPLOYMENT_TARGET=13.0
+    cargo build --locked --release --target aarch64-apple-darwin --target-dir "$target" \
+        -p usque-engine -p usque-agent
+    mkdir -p "$src/MacOS" "$src/Helpers"
+    for part in MacOS/usque-engine Helpers/usque-agent; do
+        cp "$target/aarch64-apple-darwin/release/${part##*/}" "$src/$part"
+        codesign --force --timestamp=none --sign - "$src/$part"
+    done
+fi
+for part in MacOS/usque-engine Helpers/usque-agent; do
+    lipo "$src/$part" -verify_arch arm64
+    codesign --verify --strict "$src/$part"
+done
+
+if [[ "${1:-app}" == check ]]; then
+    swiftc "${flags[@]}" -warnings-as-errors -typecheck Sources/*.swift
+    files=()
+    for file in Sources/*.swift; do
+        [[ "$file" == Sources/App.swift ]] || files+=("$file")
+    done
+    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift -o "$work/integration"
+    "$work/integration" "$src/MacOS/usque-engine"
+    if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
+        swiftc "${flags[@]}" Sources/{Engine,Wire}.swift Tests/Smoke.swift -o "$work/smoke"
+        "$work/smoke" "$USQUE_READ_ONLY_SOCKET"
+    fi
+    exit 0
+fi
+make_icon
 app="$work/stage/Usque Native.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 plutil -lint Info.plist
 cp Info.plist "$contents/"
-cp "$src/Resources/AppIcon.icns" "$contents/Resources/"
+cp "$work/AppIcon.icns" "$contents/Resources/"
 cp ../../LICENSE.md "$contents/Resources/"
 for part in MacOS/usque-engine Helpers/usque-agent; do
-    codesign --verify --strict "$src/$part"
     cp -p "$src/$part" "$contents/$part"
 done
 swiftc "${flags[@]}" -O -whole-module-optimization Sources/*.swift -o "$contents/MacOS/UsqueNative"

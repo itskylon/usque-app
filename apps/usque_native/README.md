@@ -18,16 +18,27 @@
 
 ## 编译与验证
 
-安装 Swift 命令行工具。默认从 /Applications/Usque KnWork 0.4.0.app 获取签名的引擎、配套 agent 和图标。也可以通过 USQUE_APP 指定可信的同版本 .app 路径。构建脚本会校验签名和拷贝前后的二进制一致性，产物使用本地临时签名，未经 Apple 公证。
+在 Apple 芯片 Mac 上安装 Xcode 命令行工具、Rustup 和 CMake。以下命令从仓库根目录运行。默认使用 [Cargo.lock](../../Cargo.lock) 锁定的依赖编译引擎与配套 agent。脚本将 [Usque.svg](Resources/Usque.svg) 转成多尺寸 macOS 图标，用于访达、程序坞、应用侧栏和预览。
 
 ```sh
-./build.sh check
+cd apps/usque_native
 ./build.sh preview
+./build.sh check
 ./build.sh app
 ./build.sh dmg
 ```
 
-默认输出目录为 build，可用 OUTPUT_DIR 覆盖。check 在临时目录启动独立引擎并做读写测试，另可用 USQUE_READ_ONLY_SOCKET 指向已有引擎做只读检查。preview 用独立编译的测试数据渲染，不读取账号或网络状态。
+### 选择引擎
+
+- 常规构建会使用仓库里的 Rust 源码，不需要 Flutter 或已安装的 Usque。
+- 如果现有 KnWork 版本已经能登录，可执行 `USQUE_APP="/Applications/Usque Native.app" ./build.sh dmg` 复用该版本的引擎与 agent。请仅指定可信的同版本应用。脚本会校验 arm64 架构、签名完整性与复制前后的二进制一致性。
+- 从源码构建时，IPv4 单栈入口兼容逻辑需要在编译前设置 `USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS`。仅使用组织确认的 IPv4 地址。常规双栈注册无需配置此变量。不要把组织地址、登录回调或账号配置提交到仓库。
+
+默认输出目录为 `build/`，可用 `OUTPUT_DIR` 覆盖。产物使用本地临时签名，未经 Apple 公证。磁盘映像会在打包后自动校验。
+
+### 测试
+
+`check` 在临时目录启动独立引擎并做读写测试，另可用 `USQUE_READ_ONLY_SOCKET` 指向已有引擎做只读检查。`preview` 只依赖 macOS 开发工具，使用演示数据生成截图，不读取账号或网络状态。
 
 默认测试要求引擎处于未连接状态。如果已确认本机后台服务仍待恢复，可运行 `USQUE_TEST_EXPECT_RECOVERY=1 ./build.sh check`，验证启动和接管时均准确报告 `MACOS_AGENT_RECOVERY_UNCONFIRMED` 且没有启用监听。此检查不会修复后台服务。
 
