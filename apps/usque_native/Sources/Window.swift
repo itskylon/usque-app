@@ -227,7 +227,8 @@ struct Overview: View {
                                transport: state.raw.string(2).orDash, family: state.raw.string(3).orDash,
                                duration: state.duration, protection: state.protection) { store.toggle() }
                 TrafficCard(samples: store.samples, connected: state.connected)
-            }.frame(height: 275)
+            }.frame(height: 261)
+            MonitorCards(monitor: store.monitor, session: state).frame(height: 310)
             HStack(spacing: 14) {
                 metric(L("本次下载"), amount(3), "arrow.down", .teal)
                 metric(L("本次上传"), amount(2), "arrow.up", .orange)
@@ -235,7 +236,8 @@ struct Overview: View {
                 metric(L("已启动服务"), store.ready ? "\(state.raw.messages(15).filter { $0.int(2) == 3 }.count)" : "—", "bolt.horizontal", .purple)
             }
             HStack(alignment: .top, spacing: 14) {
-                Panel(L("快捷控制")) {
+                Foldout(title: L("快捷控制"), icon: "switch.2",
+                        summary: L("系统代理") + " " + onOff(4) + "  ·  TUN " + onOff(1)) {
                     let vpn = store.caps.int(1) == 1
                     Feature(store: store, key: .tun, name: L("虚拟网卡"), icon: "network",
                             hint: vpn ? L("通过 TUN 接管应用流量") : L("需要可用的 macOS 后台服务"), available: vpn)
@@ -249,7 +251,8 @@ struct Overview: View {
                     Feature(store: store, key: .chain, name: L("链式代理"), icon: "link",
                             hint: chain ? L("通过 WARP 连接已配置的出口") : L("未配置上游出口"), available: chain)
                 }
-                Panel(L("连接详情")) {
+                Foldout(title: L("连接详情"), icon: "slider.horizontal.3",
+                        summary: "SOCKS5   " + (state.active(2) ? state.frontend(2)?.strings(3).first ?? "—" : L("未监听"))) {
                     Line(L("出口 IP"), "globe") { CopyAddress(text: state.address) }
                     Divider()
                     ForEach([3,2], id: \.self) { kind in
@@ -264,6 +267,10 @@ struct Overview: View {
         }
     }
 
+    private func onOff(_ kind: Int) -> String {
+        state.active(kind) ? L("已开启") : L("已关闭")
+    }
+
     private func metric(_ title: String, _ value: String, _ icon: String, _ tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
@@ -276,5 +283,29 @@ struct Overview: View {
         }.padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 72)
             .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).stroke(.primary.opacity(0.07)))
+    }
+}
+
+private struct Foldout<Content: View>: View {
+    let title: String
+    let icon: String
+    let summary: String
+    @ViewBuilder let content: () -> Content
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: icon).foregroundStyle(Color.accentColor)
+                    Text(title).font(.system(size: 14, weight: .semibold)).layoutPriority(1)
+                    Spacer()
+                    Text(summary).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8).help(summary)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(.secondary)
+                }.frame(height: 50).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if expanded { VStack(alignment: .leading) { content() }.padding(.bottom, 14) }
+        }.padding(.horizontal, 18).frame(maxWidth: .infinity)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
     }
 }

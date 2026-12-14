@@ -33,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         installTray()
         observePreferences()
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 704),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 850),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "Usque Native"
@@ -46,9 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.minSize = NSSize(width: 976, height: 616)
         window.center()
         window.setFrameAutosaveName("UsqueNativeMain")
+        NotificationCenter.default.addObserver(self, selector: #selector(updateVisibility),
+            name: NSWindow.didChangeOcclusionStateNotification, object: window)
         show()
+        updateVisibility()
         store.start()
         #endif
+    }
+
+    @objc private func updateVisibility() {
+        store.monitor.visible = window.occlusionState.contains(.visible)
     }
 
     private func observePreferences() {

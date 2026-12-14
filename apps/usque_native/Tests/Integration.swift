@@ -16,6 +16,7 @@ import Foundation
 @main @MainActor struct Integration {
     static func main() async throws {
         try checkLanguages()
+        try await checkMonitor()
         guard EnrollmentAuthorization.team(" KnWork ") == "knwork",
               EnrollmentAuthorization.team("knwork.example") == nil,
               EnrollmentAuthorization.team("-knwork") == nil else { throw EngineError.invalidResponse }

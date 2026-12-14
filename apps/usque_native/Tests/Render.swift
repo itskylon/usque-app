@@ -25,8 +25,24 @@ import SwiftUI
     let geo = Wire().setting(2,"SG").setting(3,"Singapore")
     let exit = Wire().setting(1,"192.0.2.42").setting(3,geo)
     let live = Wire().setting(1,5).setting(2,"h3").setting(3,"ipv4").setting(6,stats).setting(7,exit)
-        .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3)).appending(15,Wire().setting(1,3).setting(2,3))
-    store.session = Session(raw:live)
+        .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3).setting(3,"127.0.0.1:1088"))
+        .appending(15,Wire().setting(1,3).setting(2,3).setting(3,"127.0.0.1:8080"))
+    let metrics = Wire().setting(4, 48).setting(5, 1).setting(18, 1).setting(56, 1).setting(59, 1)
+    store.session = Session(raw: live.setting(17, Wire().setting(4, metrics)))
+    let monitor = store.monitor
+    monitor.replace(TestSite.initial)
+    monitor.order = .added
+    monitor.mode = "rule"
+    monitor.local = LocalNetwork(kind: "wifi", ssid: "Office_WiFi", ip: "192.0.2.15", gateway: "192.0.2.1", gatewayMS: 3)
+    for (i, site) in monitor.sites.enumerated() {
+        let hint: [String?] = ["DIRECT", "Usque-WARP", nil, "HK 02", "SG 01"]
+        for offset in [55, 93, 28, 17, 3, 26, 47, 31, 48, 27, 0] {
+            let value = Double([68, 124, 183, 242, 386][i] + offset)
+            let sample = WebTiming(ttfbMS: value, dnsMS: 5, tcpMS: 16, tlsMS: 21, status: 200)
+            monitor.record(SiteResult(timing: sample, prediction: hint[i]), for: site)
+            if site == .internet { monitor.internet = sample }
+        }
+    }
     store.diagnostic = Wire().setting(2, 4)
         .appending(8, Wire().setting(1, "engine.control_channel").setting(3, 3))
         .appending(8, Wire().setting(1, "physical.dns_available").setting(3, 4))
@@ -39,13 +55,23 @@ import SwiftUI
     }
     store.samples[59] = (251904, 50176)
     for (name, width, height, page, dark) in [
-        ("Home",1120,704,SectionID.home,true), ("Compact",976,656,.home,false),
+        ("Home",1216,850,SectionID.home,true), ("Compact",976,850,.home,false),
+        ("Sites",566,500,.home,true), ("Timing",520,450,.home,true),
         ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
         ("Enrollment",540,345,.accounts,false),
         ("Routing",976,656,.routing,false), ("Diagnostics",976,656,.diagnostics,true),
         ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true)
     ] {
-        if name == "Offline" { store.session = Session(raw: Wire().setting(1,1)); store.samples = [] }
+        if name == "Offline" {
+            store.session = Session(raw: Wire().setting(1,1))
+            store.samples = []
+            monitor.mode = nil
+            monitor.local = LocalNetwork(kind: "wifi")
+            monitor.internet = WebTiming(error: .timeout)
+            for site in monitor.sites {
+                monitor.record(SiteResult(timing: WebTiming(error: site.warp ? .unavailable : .timeout)), for: site)
+            }
+        }
         store.section = page
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         // Exercise a live preference change on the same window used for the settings screenshot.
@@ -53,7 +79,11 @@ import SwiftUI
             defaults.set(language == .ja ? "en" : "ja", forKey: AppLanguage.preference)
         }
         let view: NSView
-        if name == "Enrollment" {
+        if name == "Sites" {
+            view = NSHostingView(rootView: ManageSites(monitor: monitor))
+        } else if name == "Timing" {
+            view = NSHostingView(rootView: TimingDetails(monitor: monitor, site: TestSite.initial[0]))
+        } else if name == "Enrollment" {
             view = NSHostingView(rootView: EnrollmentSheet(engine: store.engine!, profileID: "", onSuccess: {}))
         } else {
             view = NSHostingView(rootView: Shell(store:store).frame(width: CGFloat(width), height: CGFloat(height)))

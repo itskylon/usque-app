@@ -1,6 +1,6 @@
 # Usque Native · KnWork
 
-面向 Apple Silicon 的 macOS 客户端，部署目标为 macOS 13。AppKit 管理应用生命周期、窗口和状态栏，SwiftUI 绘制主界面。使用同一份 0.4.0 Rust 引擎，网络实现和 Zero Trust 注册逻辑均保留在 Rust 中。
+面向 Apple Silicon 的 macOS 客户端，部署目标为 macOS 13。AppKit 管理应用生命周期、窗口和状态栏，SwiftUI 绘制主界面。使用同一份 0.4.0 Rust 引擎，隧道和 Zero Trust 注册逻辑均保留在 Rust 中，概览的网络测量由原生客户端发起。
 
 ## 运行
 
@@ -15,6 +15,16 @@
 - 诊断支持运行和取消标准检查。设置支持界面语言、外观、传输协议、IP 策略、MTU、自动连接和 Kill Switch。
 
 高级场景、订阅、链式出口导入、后台服务维护和高级 DNS 编辑等仍使用原版。TUN 取决于现有 macOS 后台服务和引擎能力。此包不安装系统服务。
+
+## 网站访问耗时与网络环境
+
+在概览点「＋」管理最多 10 个测试地址，可为同一网站分别添加系统网络和 Usque-WARP 两条记录。只添加适合定期访问的 HTTPS 地址。网址和测速路径保存在本机偏好中，请勿填写带有敏感信息的路径。点一行可查看 HTTP 状态、可用的 DNS、TCP、TLS 耗时和最近 20 次结果。历史只保留在内存中。
+
+- 默认在概览可见时每 60 秒刷新，可选手动、30 秒或 300 秒。预设网站为 Apple 开发者、Cloudflare、Wikipedia、GitHub 和 ChatGPT，Wikipedia 使用 Usque-WARP。可以修改或删除预设。
+- 测试使用独立的 HTTPS HEAD 请求，包含连接建立到首字节的时间，不加载网页内容、不携带浏览器 Cookie、不跟随跳转。HTTP 错误也有响应时间，图中用红色显示。经代理时，无法区分远端 DNS 和 TCP 耗时的字段显示为「—」。
+- 系统网络遵循 macOS 的网络设置。Surge 以规则模式运行且本机命令行可用时，对站点根地址额外显示规则预测，标记为「预计」或「≈」。它不能证明实际出口。Usque-WARP 只使用引擎报告的活动 127.0.0.1 代理，优先 HTTP，其次 SOCKS5。没有可用代理就不发起该项测试。
+- 网络环境使用当前物理接口地址，Wi‑Fi 名称以系统允许读取的内容为准。网关测量为 ICMP 往返时间，外网测量为系统网络访问 www.cloudflare.com 的首字节时间，独立于可编辑的网站列表。两者不能相减来计算某段线路延迟。
+- WARP RTT 和区间丢包率来自当前 Rust 隧道。无有效样本、采样过期、断开连接或协议不支持时显示「—」。
 
 ## 编译与验证
 
@@ -48,4 +58,4 @@ cd apps/usque_native
 
 默认测试要求引擎处于未连接状态。如果已确认本机后台服务仍待恢复，可运行 `USQUE_TEST_EXPECT_RECOVERY=1 ./build.sh check`，验证启动和接管时均准确报告 `MACOS_AGENT_RECOVERY_UNCONFIRMED` 且没有启用监听。此检查不会修复后台服务。
 
-IPC 字段定义见 [control.proto](../../proto/usque/v1/control.proto)。更新引擎时同步检查 Engine、Wire、Store、Enrollment 中的字段映射和能力标志。
+IPC 字段定义见 [control.proto](../../proto/usque/v1/control.proto)。更新引擎时同步检查 Engine、Wire、Store、Enrollment 和 Monitor 中的字段映射和能力标志。

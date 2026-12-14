@@ -80,6 +80,7 @@ enum Setting: String {
 }
 
 @MainActor final class Store: ObservableObject {
+    let monitor = NetworkMonitor()
     let host: EngineHosting
     init(host: EngineHosting? = nil) { self.host = host ?? EngineHost() }
     @Published var engine: Engine?

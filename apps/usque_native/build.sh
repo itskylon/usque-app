@@ -82,7 +82,7 @@ if [[ "${1:-app}" == check ]]; then
     for file in Sources/*.swift; do
         [[ "$file" == Sources/App.swift ]] || files+=("$file")
     done
-    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift Tests/Languages.swift -o "$work/integration"
+    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift Tests/Languages.swift Tests/MonitorChecks.swift -o "$work/integration"
     "$work/integration" "$src/MacOS/usque-engine"
     if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
         swiftc "${flags[@]}" Sources/{Engine,Wire,Localization}.swift Tests/Smoke.swift -o "$work/smoke"
