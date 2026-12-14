@@ -238,10 +238,6 @@ private struct NetworkView: View {
     let session: Session
     let refresh: () -> Void
     private var link: LocalNetwork { monitor.local }
-    private var mode: String {
-        L(["rule": "规则代理", "global": "全局代理", "direct": "直接连接"][monitor.mode ?? ""] ?? "未知")
-    }
-
     private func field(_ name: String, _ value: String, _ symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
@@ -273,7 +269,7 @@ private struct NetworkView: View {
                 } else {
                     field(L("网络接口"), link.kind == "ethernet" ? L("有线网络") : L("未知"), "network")
                 }
-                field(L("Surge 出站模式"), mode, "arrow.triangle.branch")
+                field(L("出站模式"), session.outboundMode, "arrow.triangle.branch")
             }
             Spacer()
             ZStack {

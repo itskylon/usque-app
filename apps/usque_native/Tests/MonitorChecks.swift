@@ -73,11 +73,28 @@ import Foundation
         .appending(3, "127.0.0.1:65536").appending(3, "127.0.0.1:8080")
     let socks = Wire().setting(1, 2).setting(2, 3).appending(3, "127.0.0.1:1088")
     let raw = snapshot(known).raw.appending(15, http).appending(15, socks)
+    let tun = Wire().setting(1, 1).setting(2, 3)
+    let system = Wire().setting(1, 4).setting(2, 3)
+    let base = snapshot(known).raw
+    try check(Session(raw: base.appending(15, socks)).outboundMode == "SOCKS5")
+    try check(Session(raw: base.appending(15, http)).outboundMode == "HTTP")
+    try check(Session(raw: raw).outboundMode == "SOCKS5 + HTTP")
+    try check(Session(raw: raw.appending(15, system)).outboundMode == L("系统代理"))
+    try check(Session(raw: raw.appending(15, tun)).outboundMode == L("虚拟网卡"))
+    try check(Session(raw: raw.appending(15, tun).appending(15, system)).outboundMode
+              == L("虚拟网卡") + " + " + L("系统代理"))
+    try check(Session(raw: raw.setting(1, 6).appending(15, system.setting(2, 6))).outboundMode == "SOCKS5 + HTTP")
+    for phase in [0, 1, 2, 3, 4, 7, 8, 10] {
+        let stale = Session(raw: raw.setting(1, phase))
+        try check(stale.outboundMode == stale.label)
+    }
+    print("PASS Usque outbound modes and stale listener suppression")
     let active = TunnelPorts(Session(raw: raw))
     try check(active.http == 8080 && active.socks == 1088 && active.instance == "instance")
     let detached = TunnelPorts(Session(raw: raw.setting(1, 1)))
     try check(detached.http == nil && detached.socks == nil)
     let pending = snapshot(known).raw.appending(15, http.setting(2, 2)).appending(15, socks.setting(2, 1))
+    try check(Session(raw: pending).outboundMode == "—")
     let ports = TunnelPorts(Session(raw: pending))
     try check(ports.http == nil && ports.socks == nil)
     let unavailable = await SiteResult.measure(warp, ports: ports, mode: "rule")

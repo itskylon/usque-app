@@ -49,6 +49,20 @@ struct TunnelPorts: Equatable, Sendable {
 }
 
 extension Session {
+    // Show active system-wide frontends first. HTTP can just be the
+    // listener backing the system proxy. Never infer a mode from preferences.
+    var outboundMode: String {
+        guard connected else { return label }
+        var modes: [String] = []
+        if active(1) { modes.append(L("虚拟网卡")) }
+        if active(4) { modes.append(L("系统代理")) }
+        if modes.isEmpty {
+            if active(2) { modes.append("SOCKS5") }
+            if active(3) { modes.append("HTTP") }
+        }
+        return modes.joined(separator: " + ").orDash
+    }
+
     // usque.v1.ConnectionMetrics. A known zero is valid. Do not reuse stale observations.
     var tunnelQuality: (rtt: Int?, loss: Double?) {
         guard connected, let quality = raw.message(17), quality.int(3) != 5,
@@ -92,7 +106,6 @@ struct SiteResult: Sendable {
     @Published var order: Order { didSet { defaults.set(order.rawValue, forKey: "monitorOrder") } }
     @Published private(set) var history: [TestSite: [SiteResult]] = [:]
     @Published var local = LocalNetwork()
-    @Published var mode: String?
     @Published var internet: WebTiming?
     @Published private(set) var measuring = false
     @Published private(set) var checking = false
@@ -148,7 +161,6 @@ struct SiteResult: Sendable {
         let runLocal = network && !checking
         guard runWeb || runLocal else { return }
         // Share the public probe across both cards, even when the site list is reordered.
-        let route = Task { await SurgeMonitor.mode() }
         if runLocal {
             checking = true
             internet = nil
@@ -159,9 +171,6 @@ struct SiteResult: Sendable {
                 let link = await LocalNetwork.read()
                 guard !Task.isCancelled else { return }
                 local = link
-                let next = await route.value
-                guard !Task.isCancelled else { return }
-                mode = next
                 let sample = await external.value
                 guard !Task.isCancelled else { return }
                 internet = sample
@@ -173,15 +182,16 @@ struct SiteResult: Sendable {
         let batch = sites
         let reuse = runLocal ? externalTask : nil
         webTask = Task {
-            let current = await route.value
+            // Only system-network site predictions need the optional Surge integration.
+            let predict = batch.contains { !$0.warp && $0.url.path == "/" }
+            let surgeMode = predict ? await SurgeMonitor.mode() : nil
             guard !Task.isCancelled else { return }
-            mode = current
             await withTaskGroup(of: (TestSite, SiteResult).self) { group in
                 var pending = batch.makeIterator()
                 func enqueue() {
                     if let site = pending.next(), !Task.isCancelled {
                         group.addTask {
-                            (site, await SiteResult.measure(site, ports: ports, mode: current, external: reuse))
+                            (site, await SiteResult.measure(site, ports: ports, mode: surgeMode, external: reuse))
                         }
                     }
                 }

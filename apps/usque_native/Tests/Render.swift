@@ -32,7 +32,6 @@ import SwiftUI
     let monitor = store.monitor
     monitor.replace(TestSite.initial)
     monitor.order = .added
-    monitor.mode = "rule"
     monitor.local = LocalNetwork(kind: "wifi", ssid: "Office_WiFi", ip: "192.0.2.15", gateway: "192.0.2.1", gatewayMS: 3)
     for (i, site) in monitor.sites.enumerated() {
         let hint: [String?] = ["DIRECT", "Usque-WARP", nil, "HK 02", "SG 01"]
@@ -66,7 +65,6 @@ import SwiftUI
         if name == "Offline" {
             store.session = Session(raw: Wire().setting(1,1))
             store.samples = []
-            monitor.mode = nil
             monitor.local = LocalNetwork(kind: "wifi")
             monitor.internet = WebTiming(error: .timeout)
             for site in monitor.sites {
