@@ -15,7 +15,9 @@
 
 ![Usque Native showing connection status and traffic side by side, with sample data](assets/screenshots/usque-native-macos.jpg)
 
-Check the active account, exit region and traffic over the last minute in one window. Copy a local proxy address from the dashboard or reconnect from the menu bar. The interface currently uses Simplified Chinese. The screenshot uses fixture data.
+Check the active account, exit region and traffic over the last minute in one window. Copy a local proxy address from the dashboard or reconnect from the menu bar. The screenshot uses fixture data.
+
+Usque follows your macOS language preferences by default. Choose **Settings → General → Language** to switch between English, Simplified Chinese, Traditional Chinese, Japanese and Korean. The choice is saved locally and takes effect without reconnecting. If no preferred language is supported, the interface uses English.
 
 ## Build on Mac
 

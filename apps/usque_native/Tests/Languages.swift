@@ -1,0 +1,39 @@
+import Foundation
+
+@MainActor func checkLanguages() throws {
+    for (preferences, expected) in [
+        (["zh-CN"], AppLanguage.simplified), (["zh-SG"], .simplified),
+        (["zh-HK"], .traditional), (["zh-TW"], .traditional),
+        (["en-GB"], .en), (["fr-FR", "ja-JP"], .ja), (["ko-KR"], .ko), (["fr-FR"], .en)
+    ] {
+        precondition(AppLanguage.preferred(preferences) == expected, "Unexpected language for \(preferences)")
+    }
+
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: AppLanguage.preference)
+    defer { defaults.set(previous, forKey: AppLanguage.preference) }
+    let store = Store()
+    store.engine = Engine(socketPath: "/nonexistent")
+    store.catalog = Wire().setting(2, "fixture")
+    store.session = Session(raw: Wire().setting(1, 5))
+    store.message(L("已保存，重新连接后生效。"))
+    var keys: Set<String>?
+    for language in AppLanguage.allCases where language != .system {
+        defaults.set(language.rawValue, forKey: AppLanguage.preference)
+        guard let url = AppLanguage.bundles[language]?.url(forResource: "Localizable", withExtension: "strings"),
+              let strings = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String]
+        else { throw EngineError.invalidResponse }
+        precondition(!strings.isEmpty && (keys == nil || keys == Set(strings.keys)))
+        keys = Set(strings.keys)
+        for (key, value) in strings {
+            precondition(!value.isEmpty && L(key) == value)
+            precondition(key.components(separatedBy: "%@").count == value.components(separatedBy: "%@").count)
+        }
+        precondition(store.session.label == strings["已连接"] && store.actionTitle == strings["断开"])
+        precondition(store.notice == strings["已保存，重新连接后生效。"])
+        precondition(EngineError.rejected("TEST").localizedDescription.contains("TEST"))
+        print("PASS", language.rawValue, strings.count, "translations and live status")
+    }
+    defaults.set("system", forKey: AppLanguage.preference)
+    precondition(AppLanguage.current == AppLanguage.preferred(Locale.preferredLanguages))
+}

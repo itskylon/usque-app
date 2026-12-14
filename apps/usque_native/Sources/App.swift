@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var tray: NSStatusItem!
     private var subscription: AnyCancellable?
     private var quitting = false
+    private var menuLanguage: AppLanguage?
 
     static func main() {
         let app = NSApplication.shared
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if UI_CHECK
+        observePreferences()
         renderFixtures(store: store)
         exit(0)
         #else
@@ -29,10 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             other.activate(options: [.activateAllWindows])
             exit(0)
         }
-        installMenu()
-        applyTheme()
-        NotificationCenter.default.addObserver(self, selector: #selector(applyTheme),
-            name: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+        installTray()
+        observePreferences()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 704),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -51,7 +51,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #endif
     }
 
-    @objc private func applyTheme() {
+    private func observePreferences() {
+        applyPreferences()
+        NotificationCenter.default.addObserver(self, selector: #selector(applyPreferences),
+            name: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+    }
+
+    @objc private func applyPreferences() {
+        if menuLanguage != AppLanguage.current {
+            menuLanguage = AppLanguage.current
+            installMenu()
+        }
         let choice = UserDefaults.standard.integer(forKey: "appearance")
         let next: NSAppearance? = choice == 0 ? nil : NSAppearance(named: choice == 1 ? .aqua : .darkAqua)
         if NSApp.appearance?.name != next?.name { NSApp.appearance = next }
@@ -75,24 +85,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let bar = NSMenu()
         let app = NSMenu()
         bar.addItem(withTitle: "Usque Native", action: nil, keyEquivalent: "").submenu = app
-        app.addItem(withTitle: "关于 Usque Native", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: ",").target = self
+        app.addItem(withTitle: L("关于 Usque Native"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: L("设置…"), action: #selector(settings), keyEquivalent: ",").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "隐藏 Usque Native", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "退出 Usque Native", action: #selector(quit), keyEquivalent: "q").target = self
+        app.addItem(withTitle: L("隐藏 Usque Native"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "q").target = self
 
-        let edit = NSMenu(title: "编辑")
+        let edit = NSMenu(title: L("编辑"))
         bar.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
-        for (title, action, shortcut) in [("撤销", "undo:", "z"), ("剪切", "cut:", "x"),
-            ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+        for (title, action, shortcut) in [(L("撤销"), "undo:", "z"), (L("剪切"), "cut:", "x"),
+            (L("复制"), "copy:", "c"), (L("粘贴"), "paste:", "v"), (L("全选"), "selectAll:", "a")] {
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: shortcut)
         }
-        let view = NSMenu(title: "窗口")
+        let view = NSMenu(title: L("窗口"))
         bar.addItem(withTitle: view.title, action: nil, keyEquivalent: "").submenu = view
-        view.addItem(withTitle: "显示主窗口", action: #selector(show), keyEquivalent: "0").target = self
-        view.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        view.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        view.addItem(withTitle: L("显示主窗口"), action: #selector(show), keyEquivalent: "0").target = self
+        view.addItem(withTitle: L("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        view.addItem(withTitle: L("关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.mainMenu = bar
+    }
+
+    private func installTray() {
         tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         tray.menu = NSMenu()
         tray.menu?.delegate = self
@@ -108,13 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.addItem(withTitle: "Usque · " + store.session.label, action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
-        menu.addItem(withTitle: "显示主窗口", action: #selector(show), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L("显示主窗口"), action: #selector(show), keyEquivalent: "").target = self
         let action = menu.addItem(withTitle: store.actionTitle, action: #selector(toggle), keyEquivalent: "")
         action.target = self
         action.isEnabled = !store.busy && !store.starting && store.session.phase != 8
-        menu.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L("设置…"), action: #selector(settings), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Usque Native", action: #selector(quit), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "").target = self
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -129,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 quitting = false
                 sender.reply(toApplicationShouldTerminate: false)
                 show()
-                store.message("引擎未确认退出，请检查连接状态。", error: true)
+                store.message(L("引擎未确认退出，请检查连接状态。"), error: true)
                 store.start()
             }
         }

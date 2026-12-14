@@ -102,15 +102,18 @@ struct EnrollmentSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Cloudflare Zero Trust", systemImage: "lock.shield").font(.title2.bold())
-            Text(profileID.isEmpty ? "使用组织账号添加独立配置，保留原有账号。" : "在 Cloudflare 的登录窗口完成验证，随后将此 Mac 注册到组织。")
+            Text(profileID.isEmpty ? L("使用组织账号添加独立配置，保留原有账号。") : L("在 Cloudflare 的登录窗口完成验证，随后将此 Mac 注册到组织。"))
                 .foregroundStyle(.secondary)
-            TextField("组织名称", text: $organization, prompt: Text("knwork"))
+            TextField(L("组织名称"), text: $organization, prompt: Text("knwork"))
                 .textFieldStyle(.roundedBorder).controlSize(.large)
                 .disabled(authenticating || registering)
-            Toggle("我同意 Cloudflare 服务条款并已阅读隐私政策", isOn: $accepted)
+            Toggle(L("我同意 Cloudflare 服务条款并已阅读隐私政策"), isOn: $accepted)
                 .disabled(authenticating || registering)
-            Text("[服务条款](https://www.cloudflare.com/application/terms/)   [应用隐私政策](https://www.cloudflare.com/application/privacypolicy/)   [Zero Trust 隐私政策](https://www.cloudflare.com/privacypolicy/)")
-                .font(.callout)
+            HStack(spacing: 12) {
+                Link(L("服务条款"), destination: URL(string: "https://www.cloudflare.com/application/terms/")!)
+                Link(L("应用隐私政策"), destination: URL(string: "https://www.cloudflare.com/application/privacypolicy/")!)
+                Link(L("Zero Trust 隐私政策"), destination: URL(string: "https://www.cloudflare.com/privacypolicy/")!)
+            }.font(.callout)
             if let failure {
                 Text(failure).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
@@ -118,18 +121,18 @@ struct EnrollmentSheet: View {
             HStack {
                 if registering || authenticating {
                     ProgressView().controlSize(.small)
-                    Text(registering ? "正在注册设备…" : "等待组织登录…").foregroundStyle(.secondary)
+                    Text(registering ? L("正在注册设备…") : L("等待组织登录…")).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("取消") { browser.cancel(); dismiss() }
+                Button(L("取消")) { browser.cancel(); dismiss() }
                     .keyboardShortcut(.cancelAction).disabled(registering)
-                Button("继续登录", action: signIn)
+                Button(L("继续登录"), action: signIn)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!accepted || EnrollmentAuthorization.team(organization) == nil || authenticating || registering)
             }
         }
-        .padding(24).frame(width: 462)
+        .padding(24).frame(width: 540)
         .interactiveDismissDisabled(registering)
         .onDisappear { browser.cancel() }
     }
@@ -141,7 +144,7 @@ struct EnrollmentSheet: View {
         browser.open(team: team) { callback in
             authenticating = false
             guard let callback, EnrollmentAuthorization.accepts(callback, for: team) else {
-                failure = "登录取消、超时或未收到匹配此组织的回调。"
+                failure = L("登录取消、超时或未收到匹配此组织的回调。")
                 return
             }
             registering = true
@@ -154,7 +157,7 @@ struct EnrollmentSheet: View {
                 } catch let error as EngineError {
                     failure = error.errorDescription
                 } catch {
-                    failure = "暂时无法确认设备注册结果。请刷新账号状态，避免重复注册。"
+                    failure = L("暂时无法确认设备注册结果。请刷新账号状态，避免重复注册。")
                 }
             }
         }

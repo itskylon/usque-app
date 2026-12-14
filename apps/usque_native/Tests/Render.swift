@@ -3,6 +3,15 @@ import SwiftUI
 
 // Compiled only with -D UI_CHECK. Fixtures use documentation-only addresses.
 @MainActor func renderFixtures(store: Store) {
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: AppLanguage.preference)
+    defer { defaults.set(previous, forKey: AppLanguage.preference) }
+    let language = AppLanguage(rawValue: CommandLine.arguments[3])!
+    defaults.set(language.rawValue, forKey: AppLanguage.preference)
+    precondition(NSApp.mainMenu?.items[1].title == L("编辑"))
+    let tray = NSMenu()
+    (NSApp.delegate as! AppDelegate).menuNeedsUpdate(tray)
+    precondition(tray.items.contains { $0.title == L("显示主窗口") })
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let icon = CommandLine.arguments[2]
     NSApp.applicationIconImage = NSImage(contentsOfFile: icon)
@@ -18,6 +27,10 @@ import SwiftUI
     let live = Wire().setting(1,5).setting(2,"h3").setting(3,"ipv4").setting(6,stats).setting(7,exit)
         .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3)).appending(15,Wire().setting(1,3).setting(2,3))
     store.session = Session(raw:live)
+    store.diagnostic = Wire().setting(2, 4)
+        .appending(8, Wire().setting(1, "engine.control_channel").setting(3, 3))
+        .appending(8, Wire().setting(1, "physical.dns_available").setting(3, 4))
+        .appending(8, Wire().setting(1, "quality.rtt").setting(3, 3))
     for i in 0..<60 {
         let base = Double((i * 893 + i * i * 339) % 79) / 79
         let peak = [15, 23, 44, 49].map { pow(0.62, Double(abs($0 - i))) }.reduce(0, +)
@@ -28,12 +41,23 @@ import SwiftUI
     for (name, width, height, page, dark) in [
         ("Home",1120,704,SectionID.home,true), ("Compact",976,656,.home,false),
         ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
+        ("Enrollment",540,345,.accounts,false),
+        ("Routing",976,656,.routing,false), ("Diagnostics",976,656,.diagnostics,true),
         ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true)
     ] {
         if name == "Offline" { store.session = Session(raw: Wire().setting(1,1)); store.samples = [] }
         store.section = page
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
-        let view = NSHostingView(rootView: Shell(store:store).frame(width: CGFloat(width), height: CGFloat(height)))
+        // Exercise a live preference change on the same window used for the settings screenshot.
+        if name == "Settings" {
+            defaults.set(language == .ja ? "en" : "ja", forKey: AppLanguage.preference)
+        }
+        let view: NSView
+        if name == "Enrollment" {
+            view = NSHostingView(rootView: EnrollmentSheet(engine: store.engine!, profileID: "", onSuccess: {}))
+        } else {
+            view = NSHostingView(rootView: Shell(store:store).frame(width: CGFloat(width), height: CGFloat(height)))
+        }
         let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.titleVisibility = .hidden
@@ -45,6 +69,11 @@ import SwiftUI
         window.layoutIfNeeded()
         window.displayIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        if name == "Settings" {
+            defaults.set(language.rawValue, forKey: AppLanguage.preference)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            precondition(NSApp.mainMenu?.items[1].title == L("编辑"))
+        }
         let surface = window.contentView!.superview!
         let bitmap = surface.bitmapImageRepForCachingDisplay(in: surface.bounds)!
         surface.cacheDisplay(in: surface.bounds, to: bitmap)

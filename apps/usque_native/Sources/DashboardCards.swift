@@ -79,13 +79,13 @@ struct ConnectionCard: View {
 
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .top, spacing: 16) {
-                    metric("出口地区", flag + location, numeric: false)
-                    metric("协议", transport)
-                    metric("IP 类型", family)
-                    metric("持续时间", duration)
+                    metric(L("出口地区"), flag + location, numeric: false)
+                    metric(L("协议"), transport)
+                    metric(L("IP 类型"), family)
+                    metric(L("持续时间"), duration)
                 }
                 Label {
-                    Text("Kill Switch  ").foregroundColor(.white.opacity(0.65)) + Text(protection).fontWeight(.medium)
+                    Text(L("断网保护") + "  ").foregroundColor(.white.opacity(0.65)) + Text(protection).fontWeight(.medium)
                 } icon: {
                     Image(systemName: "shield").foregroundStyle(.white.opacity(0.65))
                 }
@@ -174,19 +174,19 @@ struct TrafficCard: View {
         let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
         VStack(alignment: .leading, spacing: 13) {
             HStack {
-                Text("实时流量").font(.system(size: 17, weight: .semibold))
+                Text(L("实时流量")).font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text("最近 60 秒").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(L("最近 60 秒")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             HStack(spacing: 14) {
-                rate("下载", symbol: "arrow.down", value: visible.last?.down, color: download)
-                rate("上传", symbol: "arrow.up", value: visible.last?.up, color: upload)
+                rate(L("下载"), symbol: "arrow.down", value: visible.last?.down, color: download)
+                rate(L("上传"), symbol: "arrow.up", value: visible.last?.up, color: upload)
             }
             TrafficGraph(samples: visible, download: download, upload: upload)
                 .padding(.top, 8)
                 .overlay {
                     if visible.isEmpty {
-                        Text(connected ? "等待流量数据" : "连接后显示流量")
+                        Text(connected ? L("等待流量数据") : L("连接后显示流量"))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .padding(.leading, 55)

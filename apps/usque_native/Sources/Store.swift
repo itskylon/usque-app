@@ -10,11 +10,11 @@ struct Session {
     var connected: Bool { phase == 5 || phase == 6 }
     var canStop: Bool { (2...7).contains(phase) }
     var label: String {
-        [1:"未连接", 2:"准备中", 3:"连接中", 4:"连接中", 5:"已连接", 6:"连接受限",
-         7:"重连中", 8:"断开中", 10:"连接错误"][phase] ?? "等待引擎"
+        L([1: "未连接", 2: "准备中", 3: "连接中", 4: "连接中", 5: "已连接", 6: "连接受限",
+           7: "重连中", 8: "断开中", 10: "连接错误"][phase] ?? "等待引擎")
     }
     var protection: String {
-        [1:"代理模式不适用", 2:"未开启", 3:"保护中", 5:"保护异常"][raw.int(9)] ?? "—"
+        L([1: "代理模式不适用", 2: "未开启", 3: "保护中", 5: "保护异常"][raw.int(9)] ?? "—")
     }
     var stats: Wire { raw.message(6) ?? Wire() }
     var exit: Wire { raw.message(7) ?? Wire() }
@@ -89,7 +89,9 @@ enum Setting: String {
     @Published var samples: [(down: Double, up: Double)] = []
     @Published var busy = false
     @Published var starting = false
-    @Published var notice: String?
+    // Resolve a visible notice again when the interface language changes.
+    @Published private var noticeText: (() -> String?)?
+    var notice: String? { noticeText?() }
     @Published var failed = false
     @Published var diagnostic = Wire()
     @Published var section = SectionID.home
@@ -104,9 +106,9 @@ enum Setting: String {
     var editable: Bool { ready && !busy && caps.int(25) == 1 }
     var checking: Bool { (1...3).contains(diagnostic.int(2)) }
     var actionTitle: String {
-        if starting { return "启动中" }
-        if !ready { return "重新加载" }
-        return session.canStop ? (session.connected ? "断开" : "取消连接") : (session.phase == 10 ? "重试" : "连接")
+        if starting { return L("启动中") }
+        if !ready { return L("重新加载") }
+        return session.canStop ? (session.connected ? L("断开") : L("取消连接")) : (session.phase == 10 ? L("重试") : L("连接"))
     }
     func value(_ key: Setting) -> Int { key.value(in: profile) }
     func enabled(_ key: Setting) -> Bool { value(key) == 1 }
@@ -117,9 +119,9 @@ enum Setting: String {
         let live = session.frontend(kind)?.strings(3) ?? []
         return live.isEmpty ? profile.message(13)?.strings(kind == 2 ? 1 : 2) ?? [] : live
     }
-    func message(_ text: String?, error: Bool = false) {
+    func message(_ text: @autoclosure @escaping () -> String?, error: Bool = false) {
         failed = error
-        notice = text
+        noticeText = text
     }
 
     func start() {
@@ -271,12 +273,12 @@ enum Setting: String {
             guard let result = try await engine.call(41, request).message(22) else {
                 throw EngineError.invalidResponse
             }
-            if result.has(10) && result.int(10) == 0 { message("设置未保存，请刷新后重试。", error: true); return }
+            if result.has(10) && result.int(10) == 0 { message(L("设置未保存，请刷新后重试。"), error: true); return }
             switch result.int(7) {
             case 1, 3: break
-            case 2: message("设置已保存，正在应用。")
-            case 4: message("已保存，重新连接后生效。")
-            default: message("未确认新设置已生效，请检查运行状态。", error: true)
+            case 2: message(L("设置已保存，正在应用。"))
+            case 4: message(L("已保存，重新连接后生效。"))
+            default: message(L("未确认新设置已生效，请检查运行状态。"), error: true)
             }
         }
     }

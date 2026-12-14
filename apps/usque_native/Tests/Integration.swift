@@ -15,6 +15,7 @@ import Foundation
 // Always create the engine here. The write tests cannot target an existing socket.
 @main @MainActor struct Integration {
     static func main() async throws {
+        try checkLanguages()
         guard EnrollmentAuthorization.team(" KnWork ") == "knwork",
               EnrollmentAuthorization.team("knwork.example") == nil,
               EnrollmentAuthorization.team("-knwork") == nil else { throw EngineError.invalidResponse }

@@ -28,6 +28,7 @@ private struct SidebarGlass: NSViewRepresentable {
 
 struct Shell: View {
     @ObservedObject var store: Store
+    @AppStorage(AppLanguage.preference) private var language = AppLanguage.system
     @AppStorage("sidebarVisible") var expanded = true
     @Environment(\.colorScheme) var scheme
     var body: some View {
@@ -62,6 +63,8 @@ struct Shell: View {
             }
             .background(scheme == .dark ? Color(red: 0.096, green: 0.102, blue: 0.115) : Color(white: 0.956))
         }
+        .id(language)
+        .environment(\.locale, AppLanguage.current.locale)
         .ignoresSafeArea()
         .frame(minWidth: 976, minHeight: 616)
     }
@@ -77,14 +80,14 @@ struct Shell: View {
             }.padding(.leading, 3).padding(.bottom, 14)
             ForEach(SectionID.allCases, id: \.self) { page in
                 if page == .diagnostics {
-                    Text("系统").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(L("系统")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
                 }
                 let selected = page == store.section
                 Button { store.section = page } label: {
                     HStack(spacing: 8) {
                         Image(systemName: page.icon).frame(width: 20).foregroundStyle(selected ? Color.white : Color.accentColor)
-                        Text(page.rawValue)
+                        Text(L(page.rawValue)).lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
                     }.padding(.horizontal, 9).frame(height: 32)
                         .foregroundStyle(selected ? Color.white : .primary)
@@ -94,9 +97,9 @@ struct Shell: View {
             }
             Spacer()
             VStack(alignment: .leading, spacing: 8) {
-                dot("系统代理", store.session.active(4))
-                dot("虚拟网卡", store.session.active(1))
-                dot("Rust 引擎", store.ready)
+                dot(L("系统代理"), store.session.active(4))
+                dot(L("虚拟网卡"), store.session.active(1))
+                dot(L("Rust 引擎"), store.ready)
             }.padding(12).foregroundStyle(.secondary).font(.system(size: 11))
         }.padding(.horizontal, 10).padding(.top, 46).padding(.bottom, 10)
     }
@@ -105,14 +108,14 @@ struct Shell: View {
         HStack(spacing: 7) {
             Circle().fill(on ? Color.green : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
             Text(name)
-        }.accessibilityLabel(name + (on ? "已启用" : "未启用"))
+        }.accessibilityLabel(name + ", " + (on ? L("已启用") : L("未启用")))
     }
 
     private var header: some View {
         HStack(spacing: 14) {
             Button { expanded.toggle() } label: { Image(systemName: "sidebar.left") }
-                .help("显示或隐藏侧边栏").keyboardShortcut("s", modifiers: [.command,.control])
-            Text(store.section.rawValue).font(.system(size: 16, weight: .semibold))
+                .help(L("显示或隐藏侧边栏")).keyboardShortcut("s", modifiers: [.command,.control])
+            Text(L(store.section.rawValue)).font(.system(size: 16, weight: .semibold))
             Spacer()
             if store.busy || store.starting { ProgressView().controlSize(.small) }
             if store.ready {
@@ -120,10 +123,10 @@ struct Shell: View {
                     Label(store.current.string(2).orDash, systemImage: "person.crop.circle")
                         .lineLimit(1).padding(.horizontal, 12).frame(height: 28)
                         .background(.quaternary, in: Capsule())
-                }.help("管理账号")
+                }.help(L("管理账号"))
             }
             Button { store.reload() } label: { Image(systemName: "arrow.clockwise") }
-                .disabled(store.busy || store.starting).help("刷新状态").keyboardShortcut("r")
+                .disabled(store.busy || store.starting).help(L("刷新状态")).keyboardShortcut("r")
         }.buttonStyle(.plain).padding(.leading, expanded ? 24 : 90).padding(.trailing, 26).frame(height: 60)
     }
 }
@@ -187,7 +190,7 @@ private struct CopyAddress: View {
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
             } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 16) }
-                .buttonStyle(.plain).foregroundStyle(.secondary).disabled(text.isEmpty).help("复制地址")
+                .buttonStyle(.plain).foregroundStyle(.secondary).disabled(text.isEmpty).help(L("复制地址"))
         }
     }
 }
@@ -219,38 +222,39 @@ struct Overview: View {
             HStack(spacing: 14) {
                 ConnectionCard(account: store.current.string(2).orDash, status: state.label, connected: state.connected,
                                busy: store.busy || store.starting || state.phase == 8, actionTitle: store.actionTitle,
-                               location: state.geo.string(3).orDash, country: state.geo.string(2),
+                               location: AppLanguage.current.locale.localizedString(forRegionCode: state.geo.string(2)) ?? state.geo.string(3).orDash,
+                               country: state.geo.string(2),
                                transport: state.raw.string(2).orDash, family: state.raw.string(3).orDash,
                                duration: state.duration, protection: state.protection) { store.toggle() }
                 TrafficCard(samples: store.samples, connected: state.connected)
             }.frame(height: 275)
             HStack(spacing: 14) {
-                metric("本次下载", amount(3), "arrow.down", .teal)
-                metric("本次上传", amount(2), "arrow.up", .orange)
-                metric("重连次数", state.connected ? String(state.raw.int(11)) : "—", "arrow.triangle.2.circlepath", .blue)
-                metric("已启动服务", store.ready ? "\(state.raw.messages(15).filter { $0.int(2) == 3 }.count)" : "—", "bolt.horizontal", .purple)
+                metric(L("本次下载"), amount(3), "arrow.down", .teal)
+                metric(L("本次上传"), amount(2), "arrow.up", .orange)
+                metric(L("重连次数"), state.connected ? String(state.raw.int(11)) : "—", "arrow.triangle.2.circlepath", .blue)
+                metric(L("已启动服务"), store.ready ? "\(state.raw.messages(15).filter { $0.int(2) == 3 }.count)" : "—", "bolt.horizontal", .purple)
             }
             HStack(alignment: .top, spacing: 14) {
-                Panel("快捷控制") {
+                Panel(L("快捷控制")) {
                     let vpn = store.caps.int(1) == 1
-                    Feature(store: store, key: .tun, name: "虚拟网卡", icon: "network",
-                            hint: vpn ? "通过 TUN 接管应用流量" : "需要可用的 macOS 后台服务", available: vpn)
+                    Feature(store: store, key: .tun, name: L("虚拟网卡"), icon: "network",
+                            hint: vpn ? L("通过 TUN 接管应用流量") : L("需要可用的 macOS 后台服务"), available: vpn)
                     Divider()
                     let system = store.caps.int(4) == 1
-                    Feature(store: store, key: .system, name: "系统代理", icon: "display",
-                            hint: !system ? "当前引擎不支持" : store.enabled(.http) ? "使用本地 HTTP 代理" : "请先启用 HTTP 代理",
+                    Feature(store: store, key: .system, name: L("系统代理"), icon: "display",
+                            hint: !system ? L("当前引擎不支持") : store.enabled(.http) ? L("使用本地 HTTP 代理") : L("请先启用 HTTP 代理"),
                             available: system && store.enabled(.http))
                     Divider()
                     let chain = store.profile.message(22) != nil
-                    Feature(store: store, key: .chain, name: "链式代理", icon: "link",
-                            hint: chain ? "通过 WARP 连接已配置的出口" : "未配置上游出口", available: chain)
+                    Feature(store: store, key: .chain, name: L("链式代理"), icon: "link",
+                            hint: chain ? L("通过 WARP 连接已配置的出口") : L("未配置上游出口"), available: chain)
                 }
-                Panel("连接详情") {
-                    Line("出口 IP", "globe") { CopyAddress(text: state.address) }
+                Panel(L("连接详情")) {
+                    Line(L("出口 IP"), "globe") { CopyAddress(text: state.address) }
                     Divider()
                     ForEach([3,2], id: \.self) { kind in
                         Line(kind == 3 ? "HTTP" : "SOCKS5", kind == 3 ? "server.rack" : "cable.connector",
-                             note: state.active(kind) ? "监听中" : "未监听") {
+                             note: state.active(kind) ? L("监听中") : L("未监听")) {
                             CopyAddress(text: store.addresses(kind).first ?? "")
                         }
                         if kind == 3 { Divider() }

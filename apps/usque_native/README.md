@@ -12,7 +12,7 @@
 - 账号配置支持检查注册状态、切换和重命名。首次注册先检查状态，已有账号可点「添加 Zero Trust 账号」。在系统认证窗口完成登录。
 - 代理页修改 HTTP 和 SOCKS5 端口时保留原有地址。系统代理需要打开 HTTP。
 - 分流规则支持添加和删除域名及 CIDR 规则，作用于 Usque 全部账号。不会写入 Surge。
-- 诊断支持运行和取消标准检查。设置支持外观、传输协议、IP 策略、MTU、自动连接和 Kill Switch。
+- 诊断支持运行和取消标准检查。设置支持界面语言、外观、传输协议、IP 策略、MTU、自动连接和 Kill Switch。
 
 高级场景、订阅、链式出口导入、后台服务维护和高级 DNS 编辑等仍使用原版。TUN 取决于现有 macOS 后台服务和引擎能力。此包不安装系统服务。
 
@@ -27,6 +27,12 @@ cd apps/usque_native
 ./build.sh app
 ./build.sh dmg
 ```
+
+### 界面语言
+
+「设置 → 通用 → 语言」可选择跟随系统、简体中文、繁体中文、英语、日语或韩语。默认启动时按 macOS 首选语言顺序匹配，未匹配时使用英语。手动切换立即生效，偏好保存在原生应用内，独立于 Rust 引擎和各账号。Cloudflare 登录网页及 macOS 授权弹窗各自决定显示语言。
+
+翻译位于 `Resources/*.lproj/Localizable.strings`，常规文案以简体中文原文为键，诊断检查项使用引擎的检查 ID。构建时会校验文件格式，`check` 还会核对各语言的键名、占位符及语言匹配。运行 `USQUE_PREVIEW_LANGUAGE=all ./build.sh preview` 可生成所有语言的演示截图，也可指定 `en`、`zh-Hans`、`zh-Hant`、`ja` 或 `ko`。
 
 ### 选择引擎
 

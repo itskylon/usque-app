@@ -7,12 +7,12 @@ enum EngineError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .unavailable: return "无法连接本机 Usque 网络引擎。"
-        case .invalidResponse: return "网络引擎返回的数据无效，请检查版本。"
-        case .untrustedPeer: return "无法确认网络引擎属于当前用户，已停止通信。"
-        case .timeout: return "网络引擎响应超时，请刷新状态。"
-        case .frameTooLarge: return "网络引擎消息超出大小限制。"
-        case .rejected(let code): return "网络引擎未能完成操作（\(code)）。"
+        case .unavailable: return L("无法连接本机 Usque 网络引擎。")
+        case .invalidResponse: return L("网络引擎返回的数据无效，请检查版本。")
+        case .untrustedPeer: return L("无法确认网络引擎属于当前用户，已停止通信。")
+        case .timeout: return L("网络引擎响应超时，请刷新状态。")
+        case .frameTooLarge: return L("网络引擎消息超出大小限制。")
+        case .rejected(let code): return String(format: L("网络引擎未能完成操作（%@）。"), code)
         }
     }
 }

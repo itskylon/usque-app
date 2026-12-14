@@ -38,10 +38,22 @@ make_icon() {
     iconutil -c icns "$icons" -o "$work/AppIcon.icns"
 }
 
+plutil -lint Resources/*.lproj/Localizable.strings
+if [[ "${1:-app}" == preview || "${1:-app}" == check ]]; then
+    cp -R Resources/*.lproj "$work/"
+fi
 if [[ "${1:-app}" == preview ]]; then
     make_icon
     swiftc "${flags[@]}" -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
-    "$work/render" "$out" "$work/AppIcon.icns"
+    if [[ "${USQUE_PREVIEW_LANGUAGE:-}" == all ]]; then
+        for resource in Resources/*.lproj; do
+            lang=$(basename "$resource" .lproj)
+            mkdir -p "$out/$lang"
+            "$work/render" "$out/$lang" "$work/AppIcon.icns" "$lang"
+        done
+    else
+        "$work/render" "$out" "$work/AppIcon.icns" "${USQUE_PREVIEW_LANGUAGE:-system}"
+    fi
     exit 0
 fi
 
@@ -70,10 +82,10 @@ if [[ "${1:-app}" == check ]]; then
     for file in Sources/*.swift; do
         [[ "$file" == Sources/App.swift ]] || files+=("$file")
     done
-    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift -o "$work/integration"
+    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift Tests/Languages.swift -o "$work/integration"
     "$work/integration" "$src/MacOS/usque-engine"
     if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
-        swiftc "${flags[@]}" Sources/{Engine,Wire}.swift Tests/Smoke.swift -o "$work/smoke"
+        swiftc "${flags[@]}" Sources/{Engine,Wire,Localization}.swift Tests/Smoke.swift -o "$work/smoke"
         "$work/smoke" "$USQUE_READ_ONLY_SOCKET"
     fi
     exit 0
@@ -84,6 +96,7 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 plutil -lint Info.plist
 cp Info.plist "$contents/"
+cp -R Resources/*.lproj "$contents/Resources/"
 cp "$work/AppIcon.icns" "$contents/Resources/"
 cp ../../LICENSE.md "$contents/Resources/"
 for part in MacOS/usque-engine Helpers/usque-agent; do
