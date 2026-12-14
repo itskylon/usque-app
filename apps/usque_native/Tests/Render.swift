@@ -75,6 +75,9 @@ import SwiftUI
             let error = Wire().setting(1, EngineError.recoveryCode)
             store.session = Session(raw: Wire().setting(1, 10).setting(8, error).setting(9, 5))
         }
+        if name == "Accounts" {
+            store.catalog = store.catalog.appending(1, profile.setting(1, "spare").setting(2, "Personal"))
+        }
         store.section = page
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         // Exercise a live preference change on the same window used for the settings screenshot.

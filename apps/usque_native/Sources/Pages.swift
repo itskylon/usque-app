@@ -6,6 +6,7 @@ struct Accounts: View {
     @State private var initialID = ""
     @State private var renameID = ""
     @State private var newName = ""
+    @State private var pendingDeletion: Wire?
     @State private var identities: [Wire] = []
 
     var body: some View {
@@ -37,6 +38,16 @@ struct Accounts: View {
                                 store.perform { client in _ = try await client.call(17, Wire().setting(1, id)) }
                             }.disabled(store.session.canStop || store.session.phase == 8)
                         }
+                        Button(role: .destructive) { pendingDeletion = account } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(selected ? Color.secondary : Color.red)
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(Text(String(format: L("删除账号“%@”"), account.string(2))))
+                        .disabled(selected || store.profiles.count < 2)
+                        .help(store.profiles.count < 2 ? L("至少保留一个账号。") :
+                              selected ? L("请先切换到其他账号。") : L("删除账号"))
                     }
                 }
             }
@@ -53,6 +64,16 @@ struct Accounts: View {
                     .buttonStyle(.borderedProminent)
             }.padding(.top, 14)
         }.disabled(!store.ready || store.busy)
+        .alert(L("删除账号"), isPresented: Binding(
+            get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { account in
+            Button(L("取消"), role: .cancel) {}.keyboardShortcut(.defaultAction)
+            Button(L("删除"), role: .destructive) {
+                store.deleteAccount(id: account.string(1), name: account.string(2))
+            }
+        } message: { account in
+            Text(verbatim: String(format: L("确定删除“%@”吗？此操作将移除本机两个客户端共用的账号和凭据，并可能解绑付费许可证。删除后无法撤销。"), account.string(2)))
+        }
         .sheet(isPresented: $enrollment) {
             if let engine = store.engine {
                 EnrollmentSheet(engine: engine, profileID: initialID) { identities = []; store.reload() }

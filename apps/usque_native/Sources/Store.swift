@@ -234,6 +234,26 @@ enum Setting: String {
         }
     }
 
+    func deleteAccount(id: String, name: String) {
+        guard ready, !id.isEmpty, id != accountID, profiles.count > 1 else { return }
+        perform { [self] client in
+            // The original client may have renamed or switched accounts during confirmation.
+            catalog = try await Self.readProfiles(client)
+            guard !accountID.isEmpty, id != accountID, profiles.count > 1,
+                  profiles.contains(where: { $0.string(1) == id && $0.string(2) == name }) else {
+                message(L("账号列表已变更，请重新确认。"), error: true)
+                return
+            }
+            do {
+                _ = try await client.call(16, Wire().setting(1, id))
+            } catch {
+                // The engine persists removal before cleaning up credentials.
+                if let latest = try? await Self.readProfiles(client) { catalog = latest }
+                throw error
+            }
+        }
+    }
+
     func reload() {
         if ready { perform { _ in } } else { start() }
     }

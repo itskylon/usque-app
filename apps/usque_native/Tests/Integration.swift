@@ -80,6 +80,26 @@ import Foundation
             precondition(!store.busy)
             print("PASS stale recovery and idle action guard")
         }
+        let active = store.accountID
+        let extraID = UUID().uuidString.lowercased()
+        let extra = store.profile.setting(1, extraID).setting(2, "Temporary")
+        _ = try await engine.call(15, Wire().setting(1, extra))
+        store.reload()
+        try await wait(store)
+        precondition(store.profiles.count == 2 && store.accountID == active)
+        store.deleteAccount(id: active, name: store.current.string(2))
+        precondition(!store.busy)
+        // Simulate the original client renaming the account while the dialog is open.
+        _ = try await engine.call(46, Wire().setting(1, extraID).setting(2, "Renamed"))
+        store.deleteAccount(id: extraID, name: "Temporary")
+        while store.busy { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(store.failed && store.profiles.count == 2)
+        store.deleteAccount(id: extraID, name: "Renamed")
+        try await wait(store)
+        precondition(store.profiles.map { $0.string(1) } == [active] && store.accountID == active)
+        store.deleteAccount(id: active, name: store.current.string(2))
+        precondition(!store.busy)
+        print("PASS account deletion, stale confirmation, active and last account guards")
         let keep = store.value(.httpPort)
         for (key, value) in [(Setting.socksPort, 1088),(.transport,2),(.family,4),(.mtu,1400),(.http,1),(.socks,1)] {
             store.save(key, value)
