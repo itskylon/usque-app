@@ -1,0 +1,54 @@
+import AppKit
+import SwiftUI
+
+// Compiled only with -D UI_CHECK. Fixtures use documentation-only addresses.
+@MainActor func renderFixtures(store: Store) {
+    let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    let icon = CommandLine.arguments[2]
+    NSApp.applicationIconImage = NSImage(contentsOfFile: icon)
+    store.engine = Engine(socketPath: "/nonexistent")
+    store.caps = [1,2,3,4,17,25].reduce(Wire()) { $0.setting($1, 1) }
+    let proxy = Wire().setting(1,"127.0.0.1:1088").setting(2,"127.0.0.1:8080")
+    let profile = Wire().setting(1,"preview").setting(2,"KnWork").setting(4,1).setting(6,1).setting(7,1280)
+        .setting(13,proxy).setting(15, Wire().setting(2,1).setting(3,1))
+    store.catalog = Wire().setting(1,profile).setting(2,"preview").setting(4,profile)
+    let stats = Wire().setting(1,452).setting(2,19_080_775).setting(3,126_368_532)
+    let geo = Wire().setting(2,"SG").setting(3,"Singapore")
+    let exit = Wire().setting(1,"192.0.2.42").setting(3,geo)
+    let live = Wire().setting(1,5).setting(2,"h3").setting(3,"ipv4").setting(6,stats).setting(7,exit)
+        .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3)).appending(15,Wire().setting(1,3).setting(2,3))
+    store.session = Session(raw:live)
+    for i in 0..<60 {
+        let base = Double((i * 893 + i * i * 339) % 79) / 79
+        let peak = [15, 23, 44, 49].map { pow(0.62, Double(abs($0 - i))) }.reduce(0, +)
+        let rate = (43 + peak * 440) * (0.6 + base * 0.55)
+        store.samples.append((rate * 1024, (rate / 7 + base * 12) * 1024))
+    }
+    store.samples[59] = (251904, 50176)
+    for (name, width, height, page, dark) in [
+        ("Home",1120,704,SectionID.home,true), ("Compact",976,656,.home,false),
+        ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
+        ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true)
+    ] {
+        if name == "Offline" { store.session = Session(raw: Wire().setting(1,1)); store.samples = [] }
+        store.section = page
+        let frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let view = NSHostingView(rootView: Shell(store:store).frame(width: CGFloat(width), height: CGFloat(height)))
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        let surface = window.contentView!.superview!
+        let bitmap = surface.bitmapImageRepForCachingDisplay(in: surface.bounds)!
+        surface.cacheDisplay(in: surface.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: dir.appendingPathComponent(name + ".png"))
+        window.close()
+    }
+}

@@ -1,0 +1,108 @@
+import Foundation
+
+@MainActor final class TestHost: EngineHosting {
+    let socket: String
+    var starts = 0
+    var ownsProcess: Bool { starts > 1 }
+    init(socket: String) { self.socket = socket }
+    func start() async throws -> String {
+        starts += 1
+        return starts == 1 ? socket : socket + ".new"
+    }
+    func stop() async throws {}
+}
+
+// Always create the engine here. The write tests cannot target an existing socket.
+@main @MainActor struct Integration {
+    static func main() async throws {
+        guard EnrollmentAuthorization.team(" KnWork ") == "knwork",
+              EnrollmentAuthorization.team("knwork.example") == nil,
+              EnrollmentAuthorization.team("-knwork") == nil else { throw EngineError.invalidResponse }
+        let callback = "com.cloudflare.warp://knwork.cloudflareaccess.com/auth?token=fixture"
+        for (input, valid) in [
+            (callback, true), (callback + "&token=second", false), (callback + "#fragment", false),
+            (callback.replacingOccurrences(of: "knwork", with: "other"), false),
+            (callback.replacingOccurrences(of: ".com/", with: ".com.invalid/"), false),
+            (callback.replacingOccurrences(of: "com.cloudflare.warp:", with: "https:"), false)
+        ] {
+            guard let url = URL(string: input), EnrollmentAuthorization.accepts(url, for: "knwork") == valid
+            else { throw EngineError.invalidResponse }
+        }
+        print("PASS synthetic Zero Trust callback checks")
+        let path = URL(fileURLWithPath: "/private/tmp/usque-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let socket = path.appendingPathComponent("ctl.sock").path
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        child.arguments = ["--socket", socket, "--config", path.appendingPathComponent("test.json").path, "--parent-pid", String(getpid())]
+        child.environment = ["HOME": path.path, "CFFIXED_USER_HOME": path.path, "PATH": "/usr/bin:/bin"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        defer {
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+            try? FileManager.default.removeItem(at: path)
+        }
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: socket) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard child.isRunning else { throw EngineError.unavailable }
+        let engine = Engine(socketPath: socket)
+        let store = Store()
+        store.engine = engine
+        store.caps = try await engine.call(24).message(15) ?? Wire()
+        store.session = Session(raw: try await engine.call(10).message(11) ?? Wire())
+        store.catalog = try await engine.call(11,Wire().setting(1,1)).message(12) ?? Wire()
+        // The temporary profile is isolated, but macOS service recovery is host-wide.
+        // Require an explicit expectation so a new recovery error still fails a normal run.
+        let recovery = ProcessInfo.processInfo.environment["USQUE_TEST_EXPECT_RECOVERY"] == "1"
+        func isIdle(_ session: Session) -> Bool {
+            if !recovery { return session.phase == 1 }
+            return session.phase == 10
+                && session.raw.message(8)?.string(1) == "MACOS_AGENT_RECOVERY_UNCONFIRMED"
+                && session.raw.messages(15).isEmpty
+        }
+        guard store.editable, isIdle(store.session) else { throw EngineError.invalidResponse }
+        print("PASS isolated Rust startup", recovery ? "(host recovery pending)" : "(disconnected)")
+        let keep = store.value(.httpPort)
+        for (key, value) in [(Setting.socksPort, 1088),(.transport,2),(.family,4),(.mtu,1400),(.http,1),(.socks,1)] {
+            store.save(key, value)
+            try await wait(store)
+            guard store.value(key) == value && store.value(.httpPort) == keep else { throw EngineError.rejected(key.rawValue) }
+            print("PASS save/read", key.rawValue)
+        }
+        let id = UUID().uuidString.lowercased()
+        let rule = Wire().setting(1,id).setting(2,"domain").setting(3,"example.test").setting(4,"proxy")
+        store.editRules(adding: rule)
+        try await wait(store)
+        guard store.profile.message(25)?.messages(1).first?.string(1) == id else { throw EngineError.invalidResponse }
+        store.editRules(removing: id)
+        try await wait(store)
+        guard store.profile.message(25)?.messages(1).isEmpty != false else { throw EngineError.invalidResponse }
+        print("PASS routing add and remove")
+        let original = Wire().setting(13, Wire().appending(1,"[::1]:77").appending(1,"127.0.0.1:77").setting(90,35))
+        let result = try Setting.socksPort.edit(original,to:1088)
+        guard result.message(13)?.strings(1) == ["[::1]:1088","127.0.0.1:1088"],
+              result.message(13)?.int(90) == 35 else { throw EngineError.invalidResponse }
+        print("PASS dual-stack listener and unknown fields")
+        // Move only our isolated endpoint to simulate losing the borrowed engine.
+        let host = TestHost(socket: socket)
+        let observer = Store(host: host)
+        observer.start()
+        for _ in 0..<100 where !observer.ready { try await Task.sleep(for: .milliseconds(30)) }
+        guard observer.ready, !host.ownsProcess else { throw EngineError.invalidResponse }
+        try FileManager.default.moveItem(atPath: socket, toPath: socket + ".new")
+        for _ in 0..<150 where !observer.ready || !host.ownsProcess {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        guard observer.ready, isIdle(observer.session), host.starts == 2 else { throw EngineError.unavailable }
+        try await observer.stop()
+        print("PASS engine handover without connecting")
+    }
+
+    static func wait(_ store: Store) async throws {
+        while store.busy { try await Task.sleep(for: .milliseconds(20)) }
+        if store.failed { print(store.notice ?? "Failure"); throw EngineError.invalidResponse }
+    }
+}
