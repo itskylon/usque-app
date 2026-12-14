@@ -49,6 +49,19 @@ struct Shell: View {
                                 Button { store.message(nil) } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
                             }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
                         }
+                        if store.session.needsNetworkRecovery {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                Text(store.recoveryFailed
+                                     ? EngineError.rejected(EngineError.recoveryCode).localizedDescription
+                                     : L("macOS 后台服务尚未确认上次断开后的清理已完成。"))
+                                    .help(EngineError.recoveryCode)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button(L("恢复网络")) { store.recoverNetwork() }
+                                    .disabled(store.busy || store.starting || store.engine == nil)
+                            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                        }
                         switch store.section {
                         case .home: Overview(store: store)
                         case .accounts: Accounts(store: store)

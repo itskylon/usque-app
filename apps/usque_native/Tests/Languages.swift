@@ -32,6 +32,17 @@ import Foundation
         precondition(store.session.label == strings["已连接"] && store.actionTitle == strings["断开"])
         precondition(store.notice == strings["已保存，重新连接后生效。"])
         precondition(EngineError.rejected("TEST").localizedDescription.contains("TEST"))
+        let recovery = "MACOS_AGENT_RECOVERY_UNCONFIRMED"
+        let error = Wire().setting(1, 10).setting(8, Wire().setting(1, recovery))
+        store.session = Session(raw: error)
+        precondition(store.session.needsNetworkRecovery && store.actionTitle == strings["重试"])
+        precondition(EngineError.rejected(recovery).localizedDescription == strings["macOS 后台服务未能确认网络已恢复。请重试恢复，若仍失败请修复后台服务。"])
+        store.session = Session(raw: error.appending(15, Wire().setting(1, 2).setting(2, 3)))
+        precondition(!store.session.needsNetworkRecovery)
+        store.session = Session(raw: error.setting(8, Wire().setting(1, "OTHER")))
+        precondition(!store.session.needsNetworkRecovery)
+        store.session = Session(raw: error.setting(1, 5))
+        precondition(!store.session.needsNetworkRecovery && store.actionTitle == strings["断开"])
         print("PASS", language.rawValue, strings.count, "translations and live status")
     }
     defaults.set("system", forKey: AppLanguage.preference)

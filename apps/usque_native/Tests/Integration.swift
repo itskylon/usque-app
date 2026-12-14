@@ -67,6 +67,19 @@ import Foundation
         }
         guard store.editable, isIdle(store.session) else { throw EngineError.invalidResponse }
         print("PASS isolated Rust startup", recovery ? "(host recovery pending)" : "(disconnected)")
+        if !recovery {
+            // A stale button must fetch the current state before requesting cleanup.
+            let oldError = Wire().setting(1, EngineError.recoveryCode)
+            store.session = Session(raw: Wire().setting(1, 10).setting(8, oldError))
+            store.recoverNetwork()
+            try await wait(store)
+            guard isIdle(store.session), !store.recoveryFailed, store.notice == nil else {
+                throw EngineError.invalidResponse
+            }
+            store.recoverNetwork()
+            precondition(!store.busy)
+            print("PASS stale recovery and idle action guard")
+        }
         let keep = store.value(.httpPort)
         for (key, value) in [(Setting.socksPort, 1088),(.transport,2),(.family,4),(.mtu,1400),(.http,1),(.socks,1)] {
             store.save(key, value)

@@ -60,7 +60,8 @@ import SwiftUI
         ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
         ("Enrollment",540,345,.accounts,false),
         ("Routing",976,656,.routing,false), ("Diagnostics",976,656,.diagnostics,true),
-        ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true)
+        ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true),
+        ("Recovery",976,850,.home,true)
     ] {
         if name == "Offline" {
             store.session = Session(raw: Wire().setting(1,1))
@@ -71,6 +72,10 @@ import SwiftUI
             for site in monitor.sites {
                 monitor.record(SiteResult(timing: WebTiming(error: site.warp ? .unavailable : .timeout)), for: site)
             }
+        }
+        if name == "Recovery" {
+            let error = Wire().setting(1, EngineError.recoveryCode)
+            store.session = Session(raw: Wire().setting(1, 10).setting(8, error).setting(9, 5))
         }
         store.section = page
         let frame = NSRect(x: 0, y: 0, width: width, height: height)

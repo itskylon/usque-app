@@ -9,6 +9,10 @@ struct Session {
     var phase: Int { raw.int(1) }
     var connected: Bool { phase == 5 || phase == 6 }
     var canStop: Bool { (2...7).contains(phase) }
+    var needsNetworkRecovery: Bool {
+        phase == 10 && raw.message(8)?.string(1) == EngineError.recoveryCode
+            && !raw.messages(15).contains { $0.int(2) == 3 }
+    }
     var label: String {
         L([1: "未连接", 2: "准备中", 3: "连接中", 4: "连接中", 5: "已连接", 6: "连接受限",
            7: "重连中", 8: "断开中", 10: "连接错误"][phase] ?? "等待引擎")
@@ -84,7 +88,10 @@ enum Setting: String {
     let host: EngineHosting
     init(host: EngineHosting? = nil) { self.host = host ?? EngineHost() }
     @Published var engine: Engine?
-    @Published var session = Session(raw: Wire())
+    @Published var session = Session(raw: Wire()) {
+        didSet { if recoveryFailed && !session.needsNetworkRecovery { recoveryFailed = false } }
+    }
+    @Published private(set) var recoveryFailed = false
     @Published var caps = Wire()
     @Published var catalog = Wire()
     @Published var samples: [(down: Double, up: Double)] = []
@@ -213,6 +220,16 @@ enum Setting: String {
             do {
                 try await action(engine)
                 try await refresh(engine, full: true, sample: false)
+            } catch EngineError.rejected(EngineError.recoveryCode) {
+                // A failed disconnect may already have stopped local listeners.
+                do {
+                    try await refresh(engine, full: false, sample: false)
+                    if session.needsNetworkRecovery {
+                        recoveryFailed = true
+                    } else if session.phase == 10 {
+                        message(EngineError.rejected(EngineError.recoveryCode).localizedDescription, error: true)
+                    }
+                } catch { message(error.localizedDescription, error: true) }
             } catch { message(error.localizedDescription, error: true) }
         }
     }
@@ -221,16 +238,32 @@ enum Setting: String {
         if ready { perform { _ in } } else { start() }
     }
 
+    // Only an explicit user action may ask the agent to restore host settings.
+    // Reject a stale action if a different client has connected meanwhile.
+    func recoverNetwork() {
+        guard session.needsNetworkRecovery else { return }
+        perform { [self] engine in
+            try await refresh(engine, full: false, sample: false)
+            guard session.needsNetworkRecovery else { return }
+            recoveryFailed = false
+            try await sendConnectionRequest(engine, stop: true)
+            recoveryFailed = session.needsNetworkRecovery
+        }
+    }
+
     func toggle(background: Bool = false) {
         guard ready else { start(); return }
-        let id = accountID
         let stop = session.canStop
         perform { [self] engine in
-            let request = Wire().setting(1, id).setting(2, caps.int(51)).setting(3, background ? 1 : 0)
-            let response = try await engine.call(stop ? 13 : 12, stop ? Wire() : request)
-            guard let state = response.message(11) else { throw EngineError.invalidResponse }
-            session = Session(raw: state)
+            try await sendConnectionRequest(engine, stop: stop, background: background)
         }
+    }
+
+    private func sendConnectionRequest(_ engine: Engine, stop: Bool, background: Bool = false) async throws {
+        let request = Wire().setting(1, accountID).setting(2, caps.int(51)).setting(3, background ? 1 : 0)
+        let response = try await engine.call(stop ? 13 : 12, stop ? Wire() : request)
+        guard let state = response.message(11) else { throw EngineError.invalidResponse }
+        session = Session(raw: state)
     }
 
     func save(_ key: Setting, _ value: Int) {

@@ -5,6 +5,8 @@ enum EngineError: LocalizedError {
     case unavailable, invalidResponse, untrustedPeer, timeout, frameTooLarge
     case rejected(String)
 
+    static let recoveryCode = "MACOS_AGENT_RECOVERY_UNCONFIRMED"
+
     var errorDescription: String? {
         switch self {
         case .unavailable: return L("无法连接本机 Usque 网络引擎。")
@@ -12,6 +14,8 @@ enum EngineError: LocalizedError {
         case .untrustedPeer: return L("无法确认网络引擎属于当前用户，已停止通信。")
         case .timeout: return L("网络引擎响应超时，请刷新状态。")
         case .frameTooLarge: return L("网络引擎消息超出大小限制。")
+        case .rejected(Self.recoveryCode):
+            return L("macOS 后台服务未能确认网络已恢复。请重试恢复，若仍失败请修复后台服务。")
         case .rejected(let code): return String(format: L("网络引擎未能完成操作（%@）。"), code)
         }
     }
