@@ -121,9 +121,7 @@ struct TimingDetails: View {
                     let peak = max(1, samples.compactMap { $0.timing.ttfbMS }.max() ?? 1)
                     ForEach(0..<20, id: \.self) { index in
                         let entry = index < samples.count ? samples[index].timing : nil
-                        RoundedRectangle(cornerRadius: 3).fill(entry?.tint ?? .secondary.opacity(0.15))
-                            .frame(height: max(4, 70 * (entry?.ttfbMS ?? 0) / peak))
-                            .help(entry.map { $0.date.formatted(.dateTime.hour().minute().second().locale(AppLanguage.current.locale)) + " · " + ($0.failure ?? ms($0.ttfbMS)) } ?? "")
+                        historyBar(entry, peak: peak)
                     }
                 }.frame(height: 72, alignment: .bottom)
                 Text(L("仅保留本次运行的最近 20 次结果。")).font(.caption).foregroundStyle(.secondary)
@@ -133,6 +131,18 @@ struct TimingDetails: View {
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width: 520)
+    }
+
+    private func historyBar(_ entry: WebTiming?, peak: Double) -> some View {
+        let height = max(4, 70 * (entry?.ttfbMS ?? 0) / peak)
+        let tooltip = entry.map { sample in
+            let time = sample.date.formatted(.dateTime.hour().minute().second().locale(AppLanguage.current.locale))
+            return time + " · " + (sample.failure ?? ms(sample.ttfbMS))
+        } ?? ""
+        return RoundedRectangle(cornerRadius: 3)
+            .fill(entry?.tint ?? Color.secondary.opacity(0.15))
+            .frame(height: height)
+            .help(tooltip)
     }
 
     private func metric(_ title: String, _ value: String) -> some View {

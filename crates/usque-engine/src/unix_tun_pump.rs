@@ -455,10 +455,32 @@ mod tests {
         task: tokio::task::JoinHandle<io::Result<()>>,
     }
 
-    fn start<F: TunFraming>(framing: F, upload_capacity: usize) -> Fixture {
+    fn burst_pair() -> (UnixDatagram, UnixDatagram) {
         let (fd, peer) = UnixDatagram::pair().unwrap();
+        // Darwin's default socket can fill after 32 datagrams, before the
+        // single-threaded test runtime schedules the pump for a 40-frame burst.
+        #[cfg(target_os = "macos")]
+        {
+            let bytes: libc::c_int = 16 * 1024;
+            // SAFETY: fd is live and the option points to a sized integer.
+            let result = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    std::ptr::from_ref(&bytes).cast(),
+                    std::mem::size_of_val(&bytes) as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        }
         fd.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
+        (fd, peer)
+    }
+
+    fn start<F: TunFraming>(framing: F, upload_capacity: usize) -> Fixture {
+        let (fd, peer) = burst_pair();
         let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
         let (upload, uploaded) = mpsc::channel(upload_capacity);
         let (download, receive) = mpsc::channel(64);
@@ -583,9 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_drain_the_device_while_an_upload_batch_awaits_admission() {
-        let (fd, peer) = UnixDatagram::pair().unwrap();
-        fd.set_nonblocking(true).unwrap();
-        peer.set_nonblocking(true).unwrap();
+        let (fd, peer) = burst_pair();
         // SAFETY: dup of a live descriptor, owned by the test for observation only.
         let observer = unsafe { OwnedFd::from_raw_fd(libc::dup(fd.as_raw_fd())) };
         let (upload, mut uploaded) = mpsc::channel(1);

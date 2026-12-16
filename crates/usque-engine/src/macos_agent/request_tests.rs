@@ -172,10 +172,11 @@ async fn cancelling_a_sent_dial_releases_the_late_lease_and_preserves_the_owner(
 
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_nonblocking(true).unwrap();
-        // SAFETY: a terminated interface name, and a live UDP socket with a bounded index value.
+        // SAFETY: the interface name is a nul-terminated C string.
         let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
         assert_ne!(index, 0);
         assert_eq!(
+            // SAFETY: udp is live and the option length matches the index.
             unsafe {
                 libc::setsockopt(
                     udp.as_raw_fd(),
