@@ -1023,6 +1023,8 @@ impl ControlService {
         *self.data_plane.lock().await = Some(ActiveDataPlane {
             profile_id: applied.id,
             profile: applied.clone(),
+            #[cfg(target_os = "macos")]
+            dns_policy: Default::default(),
             session_generation: self.next_session_generation(),
             frontends,
             connected_at: Instant::now(),
@@ -1289,11 +1291,11 @@ impl ControlService {
                     self.network_settings_state().await,
                 )))
             }
-            control_request::Payload::GetStatus(_) => {
-                let snapshot = self.status_snapshot().await;
-                Ok(control_response::Payload::Status(Box::new(
-                    self.snapshot_with_quality_to_proto(&snapshot),
-                )))
+            control_request::Payload::GetStatus(request) => {
+                let (snapshot, dns) = self.read_status(request.include_session_dns).await;
+                let mut status = self.snapshot_with_quality_to_proto(&snapshot);
+                status.session_dns = dns;
+                Ok(control_response::Payload::Status(Box::new(status)))
             }
             control_request::Payload::ListProfiles(request) => {
                 let catalog = if request.metadata_only {
@@ -1640,6 +1642,13 @@ impl ControlService {
     }
 
     pub(crate) async fn status_snapshot(&self) -> ConnectionSnapshot {
+        self.read_status(false).await.0
+    }
+
+    async fn read_status(
+        &self,
+        include_session_dns: bool,
+    ) -> (ConnectionSnapshot, Option<v1::SessionDns>) {
         #[cfg(windows)]
         let platform_recovery_pending = self.windows_recovery.lock().await.pending.is_some();
         #[cfg(not(windows))]
@@ -1813,6 +1822,29 @@ impl ControlService {
                 error: Some(error),
             });
         }
+        // Read under the same lock as the snapshot. Never attach the previous
+        // account's resolver to a replacement session or a disconnect event.
+        let dns = if include_session_dns
+            && matches!(
+                snapshot.phase,
+                ConnectionPhase::Connected | ConnectionPhase::Degraded
+            ) {
+            #[cfg(target_os = "macos")]
+            {
+                data_plane
+                    .as_ref()
+                    .filter(|active| {
+                        active.session_generation
+                            != self.superseded_session_generation.load(Ordering::Acquire)
+                            && matches!(active.runtime.health(), RuntimeHealth::Connected { .. })
+                    })
+                    .map(|active| active.dns_policy.session_dns(&active.profile))
+            }
+            #[cfg(not(target_os = "macos"))]
+            None
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
         {
             // A reconnect can still own the old proxy lease while its shutdown
@@ -1834,7 +1866,7 @@ impl ControlService {
                 .await;
             }
         }
-        snapshot
+        (snapshot, dns)
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
@@ -2921,7 +2953,7 @@ impl ControlService {
         // Only the runtime sees the device-specific resolver. The user's
         // original profile remains the basis for reconfiguration and rollback.
         #[cfg(target_os = "macos")]
-        let Some(effective) =
+        let Some((effective, dns_policy)) =
             enterprise_dns::runtime_profile(&profile, &warp_identity, &startup_cancel).await
         else {
             return Ok(self.state.lock().await.snapshot().clone());
@@ -3417,6 +3449,8 @@ impl ControlService {
         *self.data_plane.lock().await = Some(ActiveDataPlane {
             profile_id,
             profile: profile.clone(),
+            #[cfg(target_os = "macos")]
+            dns_policy,
             session_generation,
             frontends: profile.frontends,
             connected_at: Instant::now(),
@@ -7001,6 +7035,7 @@ fn current_capabilities() -> v1::Capabilities {
 
 pub(crate) fn snapshot_to_proto(snapshot: &ConnectionSnapshot) -> v1::ConnectionSnapshot {
     v1::ConnectionSnapshot {
+        session_dns: None,
         endpoint_source: snapshot
             .endpoint_source
             .map(|source| source.as_str().to_owned())
@@ -8757,6 +8792,55 @@ mod tests {
         assert_eq!(capabilities.tls_fingerprints, [1, 3]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_dns_requires_an_explicit_status_read_of_the_live_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = ControlService::open_with_vault(
+            ConfigStore::new(directory.path().join("config.json")),
+            Arc::new(MemoryVault::default()),
+        )
+        .unwrap();
+        let status = async |include_session_dns| {
+            let response = service
+                .handle(request(
+                    "status",
+                    control_request::Payload::GetStatus(v1::GetStatusRequest {
+                        include_session_dns,
+                    }),
+                ))
+                .await;
+            let Some(control_response::Payload::Status(status)) = response.payload else {
+                panic!("missing status response");
+            };
+            status.session_dns
+        };
+        assert!(status(true).await.is_none());
+        let profile = service.config_snapshot().await.active_profile().unwrap();
+        let id = profile.id;
+        service
+            .install_test_session(profile, false, 0)
+            .await
+            .unwrap();
+        let generation = {
+            let mut plane = service.data_plane.lock().await;
+            let active = plane.as_mut().unwrap();
+            active.dns_policy = crate::enterprise_dns::Policy::Gateway(
+                "https://demo.cloudflare-gateway.com/dns-query".to_owned(),
+            );
+            active.session_generation
+        };
+        assert!(status(false).await.is_none());
+        assert!(service.event_snapshot().await.session_dns.is_none());
+        let dns = status(true).await.unwrap();
+        assert_eq!(dns.profile_id, id.to_string());
+        assert_eq!(dns.source(), v1::SessionDnsSource::Gateway);
+        service
+            .superseded_session_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
+        assert!(status(true).await.is_none());
+    }
+
     #[tokio::test]
     async fn network_quality_request_and_status_are_available_while_disconnected() {
         let directory = tempfile::tempdir().unwrap();
@@ -8781,7 +8865,7 @@ mod tests {
         let status = service
             .handle(request(
                 "status",
-                control_request::Payload::GetStatus(v1::GetStatusRequest {}),
+                control_request::Payload::GetStatus(v1::GetStatusRequest::default()),
             ))
             .await;
         let Some(control_response::Payload::Status(status)) = status.payload else {

@@ -326,7 +326,9 @@ mod tests {
 
         let request = ControlRequest {
             request_id: "pipe-test".to_owned(),
-            payload: Some(control_request::Payload::GetStatus(GetStatusRequest {})),
+            payload: Some(control_request::Payload::GetStatus(
+                GetStatusRequest::default(),
+            )),
         };
         client
             .write_all(&encode_frame(&request).expect("encode"))

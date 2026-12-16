@@ -639,6 +639,28 @@ message ConnectionSnapshot {
   ChainExitStatus chain_exit = 22;
   string ads_rule_revision = 23;
   string endpoint_source = 24;
+  // Opt-in GetStatus replies only. Never included in events or diagnostics.
+  SessionDns session_dns = 25;
+}
+
+enum SessionDnsSource {
+  SESSION_DNS_SOURCE_UNSPECIFIED = 0;
+  SESSION_DNS_SOURCE_GATEWAY = 1;
+  SESSION_DNS_SOURCE_WARP = 2;
+  SESSION_DNS_SOURCE_CUSTOM = 3;
+  SESSION_DNS_SOURCE_SYSTEM = 4;
+  SESSION_DNS_SOURCE_EDGE = 5;
+  SESSION_DNS_SOURCE_CHAIN = 6;
+}
+
+// The active WARP resolver, not the system configuration or a query log.
+message SessionDns {
+  string profile_id = 1;
+  SessionDnsSource source = 2;
+  WarpDnsMode mode = 3;
+  // Gateway URL, custom encrypted host:port (no private path), or server IPs.
+  repeated string servers = 4;
+  bool policy_unavailable = 5;
 }
 
 // No destinations, DNS content, connection IDs, or credential material.
@@ -757,7 +779,9 @@ message L4QueueSnapshot {
 }
 
 message Empty {}
-message GetStatusRequest {}
+message GetStatusRequest {
+  bool include_session_dns = 1;
+}
 message GetCapabilitiesRequest {}
 message ImportLegacyProfilesRequest {
   repeated Profile profiles = 1;

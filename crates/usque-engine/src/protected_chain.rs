@@ -450,6 +450,8 @@ impl ControlService {
         *self.data_plane.lock().await = Some(ActiveDataPlane {
             profile_id: profile.id,
             profile: profile.clone(),
+            #[cfg(target_os = "macos")]
+            dns_policy: Default::default(),
             session_generation: generation,
             frontends: profile.frontends,
             connected_at: now,

@@ -984,7 +984,7 @@ impl ControlService {
             return Ok(None);
         }
         let identity = self.load_warp_identity(target.id).await?;
-        let Some(effective) =
+        let Some((effective, dns_policy)) =
             crate::enterprise_dns::runtime_profile(target, &identity, cancellation).await
         else {
             return Ok(Some(self.state.lock().await.snapshot().clone()));
@@ -1057,6 +1057,7 @@ impl ControlService {
             let generation = self.next_session_generation();
             active.profile_id = target.id;
             active.profile = target.clone();
+            active.dns_policy = dns_policy;
             active.session_generation = generation;
             active.frontends = target.frontends;
             active.connected_at = Instant::now();

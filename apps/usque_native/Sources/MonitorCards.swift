@@ -10,6 +10,7 @@ private struct Schedule: Equatable {
 struct MonitorCards: View {
     @ObservedObject var monitor: NetworkMonitor
     let session: Session
+    let account: Wire
     @State private var editing = false
     @State private var detail: TestSite?
     private var ports: TunnelPorts { TunnelPorts(session) }
@@ -22,7 +23,7 @@ struct MonitorCards: View {
             SiteCard(monitor: monitor, editing: $editing, detail: $detail) {
                 monitor.refresh(ports, network: false)
             }
-            NetworkView(monitor: monitor, session: session) {
+            NetworkView(monitor: monitor, session: session, account: account) {
                 monitor.refresh(ports, websites: false)
             }
         }
@@ -236,6 +237,7 @@ private struct SiteRow: View {
 private struct NetworkView: View {
     @ObservedObject var monitor: NetworkMonitor
     let session: Session
+    let account: Wire
     let refresh: () -> Void
     private var link: LocalNetwork { monitor.local }
     private func field(_ name: String, _ value: String, _ symbol: String) -> some View {
@@ -289,7 +291,7 @@ private struct NetworkView: View {
                 measurement(L("外网"), monitor.internet?.failure ?? ms(monitor.internet?.ttfbMS))
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .help(L("通过系统网络测量 www.cloudflare.com 的首字节耗时。"))
-            }.font(.system(size: 13, weight: .medium)).lineLimit(1).minimumScaleFactor(0.74).padding(.top, 11)
+            }.font(.system(size: 13, weight: .medium)).lineLimit(1).minimumScaleFactor(0.74).padding(.top, 8)
             Spacer()
             Divider()
             Spacer()
@@ -297,12 +299,17 @@ private struct NetworkView: View {
                 details(L("本机 IP"), link.ip ?? "—")
                 details(L("网关"), link.gateway ?? "—")
             }
-            Spacer().frame(height: 13)
+            Spacer().frame(height: 9)
             HStack(spacing: 22) {
                 details(L("WARP 隧道 RTT"), quality.rtt.map { "\($0) ms" } ?? "—")
                 details(L("丢包率"), quality.loss.map { String(format: "%.2f%%", $0) } ?? "—")
                     .help(L("隧道没有有效的发包样本时显示破折号。"))
             }
+            Spacer()
+            Divider()
+            Spacer().frame(height: 12)
+            let dns = SessionDNS(session: session, account: account)
+            DNSRow(dns: dns, connected: session.connected).id(dns)
         }.modifier(Surface(tint: Color(red: 0.13, green: 0.18, blue: 0.226)))
     }
 

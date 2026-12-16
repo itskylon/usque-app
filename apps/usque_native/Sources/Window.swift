@@ -191,19 +191,27 @@ struct Line<Accessory: View>: View {
     }
 }
 
-private struct CopyAddress: View {
+struct CopyAddress: View {
     let text: String
+    var multiline = false
     @State private var copied = false
     var body: some View {
         HStack(spacing: 8) {
-            Text(text.orDash).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle).help(text)
+            if multiline {
+                Text(verbatim: text.orDash).font(.system(size: 12.5, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(text.orDash).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle).help(text)
+            }
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
             } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 16) }
-                .buttonStyle(.plain).foregroundStyle(.secondary).disabled(text.isEmpty).help(L("复制地址"))
+                .buttonStyle(.plain).foregroundStyle(multiline ? Color.accentColor : Color.secondary)
+                .disabled(text.isEmpty).help(L("复制地址")).accessibilityLabel(L("复制地址"))
         }
     }
 }
@@ -241,7 +249,7 @@ struct Overview: View {
                                duration: state.duration, protection: state.protection) { store.toggle() }
                 TrafficCard(samples: store.samples, connected: state.connected)
             }.frame(height: 261)
-            MonitorCards(monitor: store.monitor, session: state).frame(height: 310)
+            MonitorCards(monitor: store.monitor, session: state, account: store.current).frame(height: 310)
             HStack(spacing: 14) {
                 metric(L("本次下载"), amount(3), "arrow.down", .teal)
                 metric(L("本次上传"), amount(2), "arrow.up", .orange)

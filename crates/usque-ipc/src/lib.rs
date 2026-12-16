@@ -31,6 +31,12 @@ mod macos_contract_tests {
 #[cfg(target_os = "linux")]
 pub mod unix_fd;
 
+impl std::fmt::Debug for v1::SessionDns {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionDns { [REDACTED] }")
+    }
+}
+
 impl std::fmt::Debug for v1::SensitiveClipboardValue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -692,7 +698,9 @@ mod tests {
     fn control_request_round_trips_through_a_bounded_frame() {
         let request = ControlRequest {
             request_id: "request-1".to_owned(),
-            payload: Some(control_request::Payload::GetStatus(GetStatusRequest {})),
+            payload: Some(control_request::Payload::GetStatus(
+                GetStatusRequest::default(),
+            )),
         };
         let encoded = encode_frame(&request).unwrap();
         let decoded: ControlRequest = decode_frame(encoded).unwrap();

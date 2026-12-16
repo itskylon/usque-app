@@ -134,7 +134,9 @@ mod tests {
     fn status_request(request_id: &str) -> ControlRequest {
         ControlRequest {
             request_id: request_id.to_owned(),
-            payload: Some(control_request::Payload::GetStatus(GetStatusRequest {})),
+            payload: Some(control_request::Payload::GetStatus(
+                GetStatusRequest::default(),
+            )),
         }
     }
 

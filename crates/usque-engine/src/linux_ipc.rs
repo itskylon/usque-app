@@ -330,7 +330,9 @@ mod tests {
             .write_all(
                 &encode_frame(&ControlRequest {
                     request_id: "linux-ipc".into(),
-                    payload: Some(control_request::Payload::GetStatus(GetStatusRequest {})),
+                    payload: Some(control_request::Payload::GetStatus(
+                        GetStatusRequest::default(),
+                    )),
                 })
                 .unwrap(),
             )

@@ -485,7 +485,7 @@ fn failed_endpoint_disconnect_and_exit() {
 }
 
 fn phase(socket: &Path) -> v1::ConnectionPhase {
-    let response = control(socket, Payload::GetStatus(v1::GetStatusRequest {}));
+    let response = control(socket, Payload::GetStatus(v1::GetStatusRequest::default()));
     assert!(response.error.is_none());
     let Some(control_response::Payload::Status(status)) = response.payload else {
         panic!("missing connection status");
@@ -545,7 +545,7 @@ fn connected_peer_loss_disconnect_and_exit() {
         .recv(&mut initial)
         .expect("H3 must send a QUIC Initial");
     assert!(size >= 1200 && initial[0] & 0xf0 == 0xc0 && initial[1..5] == [0, 0, 0, 1]);
-    let response = control(&socket, Payload::GetStatus(v1::GetStatusRequest {}));
+    let response = control(&socket, Payload::GetStatus(v1::GetStatusRequest::default()));
     let Some(control_response::Payload::Status(snapshot)) = response.payload else {
         panic!("missing carrier status");
     };
@@ -727,7 +727,7 @@ fn verify_live_tunnel(socket: &Path, id: Uuid, background: bool) -> Result<Strin
     let deadline = Instant::now() + Duration::from_secs(100);
     let mut previous = None;
     loop {
-        let response = control(socket, Payload::GetStatus(v1::GetStatusRequest {}));
+        let response = control(socket, Payload::GetStatus(v1::GetStatusRequest::default()));
         let Some(control_response::Payload::Status(status)) = response.payload else {
             return Err("GetStatus returned no snapshot".into());
         };

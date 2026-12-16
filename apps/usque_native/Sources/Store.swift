@@ -188,7 +188,9 @@ enum Setting: String {
 
     private func refresh(_ client: Engine, full: Bool, sample: Bool = true) async throws {
         let previous = generation
-        let next = try await client.call(10).message(11)
+        // Only the local UI opts into the session's resolver. Older engines
+        // ignore include_session_dns and leave the row unavailable.
+        let next = try await client.call(10, Wire().setting(1, 1)).message(11)
         guard let next else { throw EngineError.invalidResponse }
         let list = full ? try await Self.readProfiles(client) : nil
         guard !Task.isCancelled, previous == generation else { return }

@@ -28,7 +28,9 @@ import SwiftUI
         .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3).setting(3,"127.0.0.1:1088"))
         .appending(15,Wire().setting(1,3).setting(2,3).setting(3,"127.0.0.1:8080"))
     let metrics = Wire().setting(4, 48).setting(5, 1).setting(18, 1).setting(56, 1).setting(59, 1)
-    store.session = Session(raw: live.setting(17, Wire().setting(4, metrics)))
+    let dns = Wire().setting(1, "preview").setting(2, 1).setting(3, 2)
+        .setting(4, "https://demo.cloudflare-gateway.com/dns-query")
+    store.session = Session(raw: live.setting(17, Wire().setting(4, metrics)).setting(25, dns))
     let monitor = store.monitor
     monitor.replace(TestSite.initial)
     monitor.order = .added
@@ -55,6 +57,7 @@ import SwiftUI
     store.samples[59] = (251904, 50176)
     for (name, width, height, page, dark) in [
         ("Home",1216,850,SectionID.home,true), ("Compact",976,850,.home,false),
+        ("DNS",504,188,.home,true), ("DNSLong",504,238,.home,false),
         ("Sites",566,500,.home,true), ("Timing",520,450,.home,true),
         ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
         ("Enrollment",540,345,.accounts,false),
@@ -85,7 +88,12 @@ import SwiftUI
             defaults.set(language == .ja ? "en" : "ja", forKey: AppLanguage.preference)
         }
         let view: NSView
-        if name == "Sites" {
+        if name == "DNS" || name == "DNSLong" {
+            let endpoint = "https://" + String(repeating: "a", count: 63) + ".cloudflare-gateway.com/dns-query"
+            let payload = name == "DNS" ? dns : dns.setting(4, endpoint)
+            let session = Session(raw: live.setting(25, payload))
+            view = NSHostingView(rootView: DNSDetails(dns: SessionDNS(session: session, account: profile)!))
+        } else if name == "Sites" {
             view = NSHostingView(rootView: ManageSites(monitor: monitor))
         } else if name == "Timing" {
             view = NSHostingView(rootView: TimingDetails(monitor: monitor, site: TestSite.initial[0]))

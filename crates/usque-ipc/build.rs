@@ -18,6 +18,13 @@ fn main() {
     // Clipboard credentials travel only in the authenticated protobuf reply.
     // Logging/diagnostic JSON and Debug must never expose their bytes.
     config.field_attribute(".usque.v1.SensitiveClipboardValue.utf8", "#[serde(skip)]");
+    // Resolver addresses can identify an organization. Keep them out of JSON.
+    config.field_attribute(".usque.v1.ConnectionSnapshot.session_dns", "#[serde(skip)]");
+    config.field_attribute(".usque.v1.SessionDns.servers", "#[serde(skip)]");
+    config.field_attribute(
+        ".usque.v1.GetStatusRequest.include_session_dns",
+        "#[serde(default)]",
+    );
     for field in [
         ".usque.v1.ProtonVpnRequest.sensitive_input",
         ".usque.v1.ProtonVpnResponse.sensitive_handoff",
@@ -25,6 +32,7 @@ fn main() {
         config.field_attribute(field, "#[serde(skip)]");
     }
     config.skip_debug([
+        ".usque.v1.SessionDns",
         ".usque.v1.SensitiveClipboardValue",
         ".usque.v1.ProtonVpnRequest",
         ".usque.v1.ProtonVpnResponse",

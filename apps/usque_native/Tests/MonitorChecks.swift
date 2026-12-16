@@ -76,6 +76,34 @@ import Foundation
     let tun = Wire().setting(1, 1).setting(2, 3)
     let system = Wire().setting(1, 4).setting(2, 3)
     let base = snapshot(known).raw
+    let account = Wire().setting(1, "a").setting(2, "Example")
+    let url = "https://example.cloudflare-gateway.com/dns-query"
+    let gateway = Wire().setting(1, "a").setting(2, 1).setting(3, 2).setting(4, url)
+    func dns(_ data: Wire, _ live: Wire = base) -> SessionDNS? {
+        SessionDNS(session: Session(raw: live.setting(25, data)), account: account)
+    }
+    let current = dns(gateway)
+    try check(current?.source == .gateway && current?.badge == "DoH" && current?.servers == [url])
+    try check(current?.account == "Example" && current?.tunnel == false)
+    try check(dns(gateway, base.appending(15, tun))?.tunnel == true)
+    try check(dns(gateway, base.setting(1, 6)) != nil)
+    try check(SessionDNS(session: Session(raw: base), account: account) == nil)
+    for phase in [0, 1, 2, 3, 4, 7, 8, 10] {
+        try check(dns(gateway, base.setting(1, phase)) == nil)
+    }
+    for invalid in [gateway.setting(1, "old"), gateway.setting(2, 88), gateway.setting(3, 1),
+                    gateway.setting(4, url + "?key=demo"), gateway.setting(5, 1), gateway.removing(4)] {
+        try check(dns(invalid) == nil)
+    }
+    let standard = gateway.setting(2, 2).setting(3, 1).setting(4, "192.0.2.53").appending(4, "2001:db8::53")
+    try check(dns(standard.setting(5, 1))?.policyUnavailable == true)
+    try check(dns(standard)?.servers.count == 2 && dns(standard)?.badge == nil)
+    let manual = gateway.setting(2, 3).setting(3, 3).setting(4, "resolver.example:853")
+    try check(dns(manual)?.source == .custom && dns(manual)?.badge == "DoT")
+    for source in [4, 5, 6] {
+        try check(dns(Wire().setting(1, "a").setting(2, source))?.servers.isEmpty == true)
+    }
+    print("PASS active DNS, account isolation, legacy engine, fallback and inactive sessions")
     try check(Session(raw: base.appending(15, socks)).outboundMode == "SOCKS5")
     try check(Session(raw: base.appending(15, http)).outboundMode == "HTTP")
     try check(Session(raw: raw).outboundMode == "SOCKS5 + HTTP")

@@ -22,6 +22,8 @@ use crate::map_windows_vpn_error as map_platform_vpn_error;
 pub(crate) struct ActiveDataPlane {
     pub(crate) profile_id: uuid::Uuid,
     pub(crate) profile: Profile,
+    #[cfg(target_os = "macos")]
+    pub(crate) dns_policy: crate::enterprise_dns::Policy,
     pub(crate) session_generation: u64,
     pub(crate) frontends: FrontendSettings,
     pub(crate) connected_at: Instant,

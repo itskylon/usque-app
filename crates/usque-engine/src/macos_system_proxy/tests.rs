@@ -384,7 +384,7 @@ async fn corrupt_recovery_is_visible_over_ipc_and_blocks_start_and_key_purge() {
     };
     let status = service
         .handle(request(control_request::Payload::GetStatus(
-            v1::GetStatusRequest {},
+            v1::GetStatusRequest::default(),
         )))
         .await;
     let Some(control_response::Payload::Status(status)) = status.payload else {
