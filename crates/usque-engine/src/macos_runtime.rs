@@ -984,6 +984,11 @@ impl ControlService {
             return Ok(None);
         }
         let identity = self.load_warp_identity(target.id).await?;
+        let Some(effective) =
+            crate::enterprise_dns::runtime_profile(target, &identity, cancellation).await
+        else {
+            return Ok(Some(self.state.lock().await.snapshot().clone()));
+        };
         let selected = self.prepare_gate_selection(target)?;
         let continuous = self.continuous_enabled().await;
         let (generation, health, gate, quality, frontends, l4, reconnect_count, listeners) = {
@@ -1003,7 +1008,7 @@ impl ControlService {
             match &mut active.runtime {
                 crate::ActiveRuntime::MacVpn(runtime) => {
                     runtime
-                        .replace(target, &identity, selected, cancellation)
+                        .replace(&effective, &identity, selected, cancellation)
                         .await?;
                 }
                 crate::ActiveRuntime::Vpn(runtime) => {
@@ -1022,7 +1027,7 @@ impl ControlService {
                         .update_safety_state(KillSwitchState::Error, LockdownState::NotSupported);
                     if let Err(error) = runtime
                         .replace_connection(
-                            target,
+                            &effective,
                             tls,
                             refresher,
                             policy,

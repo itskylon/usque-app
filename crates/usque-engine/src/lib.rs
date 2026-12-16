@@ -62,6 +62,8 @@ type DataPlaneSlot = Mutex<Option<ActiveDataPlane>>;
 mod desktop_chain;
 pub mod diagnostics;
 mod endpoint_subscriptions;
+#[cfg(target_os = "macos")]
+mod enterprise_dns;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod event_stream;
 mod gui_startup;
@@ -2853,11 +2855,6 @@ impl ControlService {
         } else {
             None
         };
-        let pin_refresher: Arc<dyn EndpointPinRefresher> = Arc::new(VaultEndpointPinRefresher {
-            profile_id,
-            vault: Arc::clone(&self.vault),
-            identity: Mutex::new(warp_identity),
-        });
         let geo_policy = match load_geo_direct_policy(&profile, &self.cache_dir) {
             Ok(policy) => policy,
             Err(error) => {
@@ -2919,14 +2916,28 @@ impl ControlService {
         let session_generation = self.next_session_generation();
         // Continuous startup owns its cancellation token while doing network work.
         // Release the mutation lock so settings and stop remain responsive.
-        // On macOS the user may be approving access to an existing account.
-        // Start the endpoint budget after local credentials are ready.
+        let reacquire_startup_lock = startup_lock.is_some();
+        drop(startup_lock);
+        // Only the runtime sees the device-specific resolver. The user's
+        // original profile remains the basis for reconfiguration and rollback.
+        #[cfg(target_os = "macos")]
+        let Some(effective) =
+            enterprise_dns::runtime_profile(&profile, &warp_identity, &startup_cancel).await
+        else {
+            return Ok(self.state.lock().await.snapshot().clone());
+        };
+        #[cfg(not(target_os = "macos"))]
+        let effective = std::borrow::Cow::Borrowed(&profile);
+        let pin_refresher: Arc<dyn EndpointPinRefresher> = Arc::new(VaultEndpointPinRefresher {
+            profile_id,
+            vault: Arc::clone(&self.vault),
+            identity: Mutex::new(warp_identity),
+        });
+        // Start the endpoint budget after Keychain access and policy discovery.
         #[cfg(target_os = "macos")]
         let connection_started = tokio::time::Instant::now();
         let connection_deadline =
             connection_started + usque_core::endpoint_connection_budget(&profile);
-        let reacquire_startup_lock = startup_lock.is_some();
-        drop(startup_lock);
         #[cfg(target_os = "linux")]
         let startup_attempt = linux_runtime::StartupAttempt::default();
         let runtime = if let Some(runtime) = test_runtime {
@@ -3036,7 +3047,7 @@ impl ControlService {
                     let dial_profile = self.track_macos_agent_dial(macos_dial_request).await;
                     let telemetry = usque_transport::ConnectionTelemetry::default();
                     let startup = Box::pin(macos_agent_runtime::MacAgentRuntime::start(
-                        &profile,
+                        &effective,
                         identity,
                         Arc::clone(&pin_refresher),
                         Arc::new(geo_policy.clone()),
@@ -3084,7 +3095,7 @@ impl ControlService {
                             session: self.reserve_macos_start().await?,
                             detaching: Arc::clone(&self.macos_detaching),
                         },
-                        &profile,
+                        &effective,
                         &identity,
                         selected_gate,
                         &startup_cancel,
@@ -3110,7 +3121,7 @@ impl ControlService {
             }
         } else {
             match Box::pin(usque_transport::DataPlaneRuntime::start_with_vpngate(
-                &profile,
+                &effective,
                 identity,
                 proxy_network::socket_protector(),
                 Some(pin_refresher),

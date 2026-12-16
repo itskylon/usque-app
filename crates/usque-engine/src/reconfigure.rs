@@ -52,6 +52,20 @@ impl ControlService {
 
         let class =
             usque_core::reconfigure::platform_class(classify_reconfigure(&previous, &profile));
+        // The WARP resolver is installed on the network stack, not the local
+        // listeners. Rebuild it when switching into or out of automatic DNS.
+        #[cfg(target_os = "macos")]
+        let class = if matches!(
+            class,
+            ReconfigureClass::HotFrontends | ReconfigureClass::HotVpnGate
+        ) && crate::enterprise_dns::eligible(&previous)
+            != crate::enterprise_dns::eligible(&profile)
+            && self.config.read().await.is_zero_trust_account(profile.id)
+        {
+            ReconfigureClass::ColdReconnect
+        } else {
+            class
+        };
         if previous
             .custom_chain()
             .is_some_and(|s| s.profile_id.is_some())

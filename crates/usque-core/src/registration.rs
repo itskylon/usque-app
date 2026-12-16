@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::config::EndpointSettings;
+use crate::config::{EndpointSettings, WarpDnsMode, WarpDnsSettings};
 use crate::identity::{
     ConsumerEntitlement, EndpointPin, IdentityError, IdentityProvider, MasqueKeyPair, WarpIdentity,
 };
@@ -446,6 +446,25 @@ impl ConsumerRegistrationClient {
         )
     }
 
+    /// Read the current device policy, including for identities enrolled before
+    /// Gateway support. This never re-enrolls a device or changes its pin.
+    pub async fn zero_trust_dns(
+        &self,
+        identity: &WarpIdentity,
+    ) -> Result<Option<WarpDnsSettings>, RegistrationError> {
+        let Some(team) = identity.provider().organization() else {
+            return Ok(None);
+        };
+        let device: DeviceDnsPolicy = self
+            .send_without_body(
+                Method::GET,
+                self.registration_url(Some(identity.device_id()))?,
+                identity.access_token(),
+            )
+            .await?;
+        device.settings(identity.device_id(), team)
+    }
+
     pub async fn account_status(
         &self,
         identity: &WarpIdentity,
@@ -777,6 +796,67 @@ struct EnrollmentRequest<'a> {
 #[derive(Serialize)]
 struct LicenseUpdate<'a> {
     license: &'a str,
+}
+
+// Decode only the fields used for DNS. The full registration response can
+// include keys and other organization policy that must not reach logs or IPC.
+#[derive(Deserialize)]
+struct DeviceDnsPolicy {
+    id: String,
+    account: DeviceAccount,
+    policy: Option<GatewayPolicy>,
+}
+
+#[derive(Deserialize)]
+struct DeviceAccount {
+    organization: String,
+}
+
+#[derive(Deserialize)]
+struct GatewayPolicy {
+    organization: Option<String>,
+    gateway_unique_id: Option<String>,
+}
+
+impl DeviceDnsPolicy {
+    fn settings(
+        self,
+        device_id: &str,
+        team: &str,
+    ) -> Result<Option<WarpDnsSettings>, RegistrationError> {
+        if self.id != device_id || !self.account.organization.eq_ignore_ascii_case(team) {
+            return Err(RegistrationError::InvalidApiResponse);
+        }
+        let Some(policy) = self.policy else {
+            return Ok(None);
+        };
+        if policy
+            .organization
+            .is_some_and(|org| !org.eq_ignore_ascii_case(team))
+        {
+            return Err(RegistrationError::InvalidApiResponse);
+        }
+        let Some(id) = policy.gateway_unique_id.filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        // Gateway IDs are single DNS labels. Never accept a URL, a second
+        // hostname, or an endpoint inferred from the Access team name.
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(RegistrationError::InvalidApiResponse);
+        }
+        let settings = WarpDnsSettings {
+            mode: WarpDnsMode::Doh,
+            server_name: format!("{}.cloudflare-gateway.com", id.to_ascii_lowercase()),
+            doh_path: "/dns-query".into(),
+            port: 443,
+            // Resolve the Gateway hostname through WARP's existing bootstrap.
+            bootstrap_ips: Vec::new(),
+        };
+        settings
+            .validate()
+            .map_err(|_| RegistrationError::InvalidApiResponse)?;
+        Ok(Some(settings))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1817,6 +1897,85 @@ mod tests {
             ),
             Err(RegistrationError::InvalidApiResponse)
         ));
+    }
+
+    #[tokio::test]
+    async fn enterprise_dns_reads_the_enrolled_device_with_its_bearer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            serve_registration_response(
+                &listener,
+                br#"{"id":"device-123","account":{"organization":"Example-Team"},
+                "policy":{"organization":"example-team","gateway_unique_id":"ABC-123"}}"#,
+            )
+            .await
+        });
+        let client = ConsumerRegistrationClient::with_api_root(
+            Url::parse(&format!("http://{socket}/")).unwrap(),
+        )
+        .unwrap();
+        let identity = identity_from_enrollment(
+            MasqueKeyPair::generate(),
+            "device-bearer".into(),
+            IdentityProvider::zero_trust("example-team").unwrap(),
+            enrollment(&MasqueKeyPair::generate()),
+            false,
+        )
+        .unwrap();
+        let settings = client.zero_trust_dns(&identity).await.unwrap().unwrap();
+        let request = server.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v0a4471/reg/device-123 "));
+        assert!(request.contains("authorization: bearer device-bearer"));
+        assert!(!request.contains("cf-access-jwt-assertion:"));
+        assert_eq!(settings.mode, WarpDnsMode::Doh);
+        assert_eq!(settings.server_name, "abc-123.cloudflare-gateway.com");
+        assert_eq!(settings.doh_path, "/dns-query");
+        assert_eq!(settings.port, 443);
+        assert!(settings.bootstrap_ips.is_empty());
+    }
+
+    #[test]
+    fn enterprise_dns_requires_matching_identity_and_a_single_valid_label() {
+        let policy = |id: &str, account: &str, team: &str, gateway: &str| {
+            serde_json::from_value::<DeviceDnsPolicy>(serde_json::json!({
+                "id": id, "account": {"organization": account},
+                "policy": {"organization": team, "gateway_unique_id": gateway}
+            }))
+            .unwrap()
+            .settings("device-123", "example")
+        };
+        assert!(policy("another", "example", "example", "valid").is_err());
+        assert!(policy("device-123", "another", "example", "valid").is_err());
+        assert!(policy("device-123", "example", "another", "valid").is_err());
+        for label in [
+            "a.b",
+            "https://bad",
+            "foo/bar",
+            "a@b",
+            "-a",
+            "a-",
+            "x ",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                policy("device-123", "example", "example", label).is_err(),
+                "{label}"
+            );
+        }
+        for no_gateway in [
+            "null",
+            "{}",
+            r#"{"gateway_unique_id":""}"#,
+            r#"{"gateway_unique_id":null}"#,
+        ] {
+            let device: DeviceDnsPolicy = serde_json::from_value(serde_json::json!({
+                "id": "device-123", "account": {"organization": "example"},
+                "policy": serde_json::from_str::<serde_json::Value>(no_gateway).unwrap()
+            }))
+            .unwrap();
+            assert!(device.settings("device-123", "example").unwrap().is_none());
+        }
     }
 
     #[tokio::test]
