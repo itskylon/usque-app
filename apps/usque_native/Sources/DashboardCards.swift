@@ -219,7 +219,7 @@ struct TrafficCard: View {
     }
 }
 
-private func byteRate(_ value: Double, compact: Bool = false) -> String {
+func byteRate(_ value: Double, compact: Bool = false) -> String {
     var amount = max(0, value)
     let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"]
     var unit = 0

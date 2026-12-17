@@ -40,7 +40,7 @@ make_icon() {
 
 plutil -lint Resources/*.lproj/Localizable.strings
 if [[ "${1:-app}" == preview || "${1:-app}" == check ]]; then
-    cp -R Resources/*.lproj "$work/"
+    cp -R Resources/*.lproj Resources/TrayLogo.svg "$work/"
 fi
 if [[ "${1:-app}" == preview ]]; then
     make_icon
@@ -96,7 +96,7 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 plutil -lint Info.plist
 cp Info.plist "$contents/"
-cp -R Resources/*.lproj "$contents/Resources/"
+cp -R Resources/*.lproj Resources/TrayLogo.svg "$contents/Resources/"
 cp "$work/AppIcon.icns" "$contents/Resources/"
 cp ../../LICENSE.md "$contents/Resources/"
 for part in MacOS/usque-engine Helpers/usque-agent; do

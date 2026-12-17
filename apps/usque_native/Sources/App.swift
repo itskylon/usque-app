@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private var tray: NSStatusItem!
     private var subscription: AnyCancellable?
+    private var rateSubscription: AnyCancellable?
     private var quitting = false
     private var menuLanguage: AppLanguage?
 
@@ -116,17 +117,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         tray.menu = NSMenu()
         tray.menu?.delegate = self
-        subscription = store.$session.map(\.phase).removeDuplicates().sink { [weak self] phase in
-            let symbol = [5,6].contains(phase) ? "shield.checkered" : "shield"
-            self?.tray.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Usque Native")
+        subscription = store.$session.map(\.connected).removeDuplicates().sink { [weak self] connected in
+            self?.tray.button?.image = TrayIcon.image(connected: connected)
             self?.tray.button?.toolTip = "Usque Native"
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        rateSubscription = nil
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "Usque · " + store.session.label, action: nil, keyEquivalent: "").isEnabled = false
+        let rate = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+        rate.isEnabled = false
+        rateSubscription = store.$session.map(\.menuRate).removeDuplicates().sink { [weak rate] title in
+            rate?.title = title
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: L("显示主窗口"), action: #selector(show), keyEquivalent: "").target = self
         let action = menu.addItem(withTitle: store.actionTitle, action: #selector(toggle), keyEquivalent: "")

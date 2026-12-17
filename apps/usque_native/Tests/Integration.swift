@@ -15,6 +15,16 @@ import Foundation
 // Always create the engine here. The write tests cannot target an existing socket.
 @main @MainActor struct Integration {
     static func main() async throws {
+        let stats = Wire().setting(4, 512).setting(5, 1536)
+        let snapshot = Wire().setting(1, 5).setting(6, stats)
+        precondition(Session(raw: snapshot).menuRate == "↓ 1.5 KB/s  ↑ 512 B/s")
+        let idle = Session(raw: snapshot.setting(1, 6).setting(6, Wire()))
+        precondition(idle.menuRate == "↓ 0 B/s  ↑ 0 B/s")
+        for phase in [1, 3, 7, 8, 10] {
+            precondition(Session(raw: snapshot.setting(1, phase)).menuRate == "—")
+        }
+        precondition(Session(raw: Wire().setting(1, 5)).menuRate == "—")
+        print("PASS menu download, upload, idle, missing and stale rates")
         try checkLanguages()
         try await checkMonitor()
         guard EnrollmentAuthorization.team(" KnWork ") == "knwork",
