@@ -24,6 +24,18 @@ import Foundation
               let strings = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String]
         else { throw EngineError.invalidResponse }
         precondition(!strings.isEmpty && (keys == nil || keys == Set(strings.keys)))
+        let navigation = SectionID.allCases.map(\.rawValue) + ["系统管理"]
+        precondition(navigation.allSatisfy { strings[$0] != nil })
+        if language == .simplified || language == .traditional {
+            precondition(navigation.allSatisfy { L($0).count == 4 }, "Expected four-character navigation labels")
+        }
+        precondition(L(SectionID.proxy.rawValue) != L("代理"), "Keep the proxy routing action separate")
+        let infoURL = url.deletingLastPathComponent().appendingPathComponent("InfoPlist.strings")
+        let usage = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil) as? [String: String]
+        for field in ["NSLocationUsageDescription", "NSLocationWhenInUseUsageDescription"] {
+            precondition(usage?[field]?.contains("Usque") == true, "Missing location purpose in \(language.rawValue)")
+            precondition(usage?[field]?.contains(L(SectionID.traffic.rawValue)) == true, "Location prompt must name the current page")
+        }
         keys = Set(strings.keys)
         for (key, value) in strings {
             precondition(!value.isEmpty && L(key) == value)

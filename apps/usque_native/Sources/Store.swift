@@ -103,6 +103,15 @@ enum Setting: String {
     @Published var failed = false
     @Published var diagnostic = Wire()
     @Published var section = SectionID.home
+    var requestedSite: TestSite?
+    #if UI_CHECK
+    var routePreview: (origin: RouteOrigin, site: TestSite?, result: SiteObservation?, period: TrafficPeriod)?
+    #endif
+
+    func showTraffic(site: TestSite? = nil) {
+        requestedSite = site
+        section = .traffic
+    }
     private var polling: Task<Void, Never>?
     private var generation = 0
 
@@ -188,9 +197,9 @@ enum Setting: String {
 
     private func refresh(_ client: Engine, full: Bool, sample: Bool = true) async throws {
         let previous = generation
-        // Only the local UI opts into the session's resolver. Older engines
-        // ignore include_session_dns and leave the row unavailable.
-        let next = try await client.call(10, Wire().setting(1, 1)).message(11)
+        // Opt in to resolver and handshake location only on the local status
+        // channel. Older engines safely ignore these fields.
+        let next = try await client.call(10, Wire().setting(1, 1).setting(2, 1)).message(11)
         guard let next else { throw EngineError.invalidResponse }
         let list = full ? try await Self.readProfiles(client) : nil
         guard !Task.isCancelled, previous == generation else { return }

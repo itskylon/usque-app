@@ -74,7 +74,7 @@ struct ManageSites: View {
                     Text(value == 0 ? L("手动") : "\(value) s").tag(value)
                 }
             }.pickerStyle(.segmented)
-            Text(L("仅在概览可见时自动发送 HTTPS HEAD 请求。")).font(.caption).foregroundStyle(.secondary)
+            Text(L("仅在运行概览可见时自动发送 HTTPS HEAD 请求。")).font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -92,6 +92,7 @@ struct ManageSites: View {
 struct TimingDetails: View {
     @ObservedObject var monitor: NetworkMonitor
     let site: TestSite
+    var onPath: ((TestSite) -> Void)?
     @Environment(\.dismiss) private var dismiss
     private var samples: [SiteResult] { monitor.history[site] ?? [] }
     var body: some View {
@@ -127,6 +128,13 @@ struct TimingDetails: View {
                 Text(L("仅保留本次运行的最近 20 次结果。")).font(.caption).foregroundStyle(.secondary)
             } else { Text(L("暂无数据")).foregroundStyle(.secondary) }
             HStack {
+                if let onPath {
+                    Button {
+                        dismiss()
+                        onPath(site)
+                    } label: { Label(L("查看路径"), systemImage: "map") }
+                        .help(L("通过当前 Usque 连接发送 HTTPS HEAD 请求，不跟随重定向。"))
+                }
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.defaultAction)
             }

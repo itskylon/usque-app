@@ -2,10 +2,11 @@ import AppKit
 import SwiftUI
 
 enum SectionID: String, CaseIterable {
-    case home = "概览", accounts = "账号配置", proxy = "代理", routing = "分流规则", diagnostics = "诊断", preferences = "设置"
+    case home = "运行概览", traffic = "网络洞察", accounts = "账号配置", proxy = "代理设置", routing = "分流规则", diagnostics = "网络诊断", preferences = "偏好设置"
     var icon: String {
         switch self {
         case .home: return "square.grid.2x2"
+        case .traffic: return "chart.bar.fill"
         case .accounts: return "person.crop.circle"
         case .proxy: return "point.3.connected.trianglepath.dotted"
         case .routing: return "arrow.triangle.branch"
@@ -64,6 +65,7 @@ struct Shell: View {
                         }
                         switch store.section {
                         case .home: Overview(store: store)
+                        case .traffic: TrafficRoutePage(store: store)
                         case .accounts: Accounts(store: store)
                         case .proxy: ProxyPage(store: store)
                         case .routing: RoutingPage(store: store)
@@ -93,7 +95,7 @@ struct Shell: View {
             }.padding(.leading, 3).padding(.bottom, 14)
             ForEach(SectionID.allCases, id: \.self) { page in
                 if page == .diagnostics {
-                    Text(L("系统")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(L("系统管理")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
                 }
                 let selected = page == store.section
@@ -101,7 +103,7 @@ struct Shell: View {
                     HStack(spacing: 8) {
                         Image(systemName: page.icon).frame(width: 20).foregroundStyle(selected ? Color.white : Color.accentColor)
                         Text(L(page.rawValue)).lineLimit(1).minimumScaleFactor(0.85)
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }.padding(.horizontal, 9).frame(height: 32)
                         .foregroundStyle(selected ? Color.white : .primary)
                         .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
@@ -246,10 +248,12 @@ struct Overview: View {
                                location: AppLanguage.current.locale.localizedString(forRegionCode: state.geo.string(2)) ?? state.geo.string(3).orDash,
                                country: state.geo.string(2),
                                transport: state.raw.string(2).orDash, family: state.raw.string(3).orDash,
-                               duration: state.duration, protection: state.protection) { store.toggle() }
-                TrafficCard(samples: store.samples, connected: state.connected)
+                               duration: state.duration, protection: state.protection,
+                               showPath: { store.showTraffic() }) { store.toggle() }
+                TrafficCard(samples: store.samples, connected: state.connected) { store.showTraffic() }
             }.frame(height: 261)
-            MonitorCards(monitor: store.monitor, session: state, account: store.current).frame(height: 310)
+            MonitorCards(monitor: store.monitor, session: state, account: store.current) { store.showTraffic(site: $0) }
+                .frame(height: 310)
             HStack(spacing: 14) {
                 metric(L("本次下载"), amount(3), "arrow.down", .teal)
                 metric(L("本次上传"), amount(2), "arrow.up", .orange)

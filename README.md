@@ -17,6 +17,10 @@
 
 Check the active account, exit region and traffic over the last minute in one window. Copy a local proxy address from the dashboard or reconnect from the menu bar. The screenshot uses fixture data.
 
+Open **Network Insights** to see usage for this session, today, the last seven days or this month. The engine keeps 90 days of totals per account on this Mac. The offline map shows the starting city, WARP entry, any active proxy chain and session exit. Select a site to test it over the current connection. Dashed segments indicate unknown paths. Target IP geolocation is off by default.
+
+With your permission, Usque asks macOS for one location fix when you open this page and matches the city offline. It does not save coordinates. If location is unavailable, click the Mac node and choose **Estimate by IP** to query ip.sb over the system network. A proxy can affect the estimate. You can also select a city manually or hide the starting point.
+
 Usque follows your macOS language preferences by default. Choose **Settings → General → Language** to switch between English, Simplified Chinese, Traditional Chinese, Japanese and Korean. The choice is saved locally and takes effect without reconnecting. If no preferred language is supported, the interface uses English.
 
 ## Build on Mac
@@ -32,7 +36,7 @@ open "build/Usque Native.app"
 
 Run `./build.sh dmg` to create a disk image in `build/`. Local builds are ad hoc signed and have no Apple notarization. The existing cross-platform release workflow packages the Flutter client separately.
 
-**Upgrading a KnWork installation?** The IPv4-only Zero Trust exception requires a verified ingress at build time. To retain an existing configuration, build with a trusted, matching 0.4.0 app instead of guessing an address.
+**Upgrading a KnWork installation?** Build the matching engine from this checkout. Use the command below only if your trusted installation already supports traffic history and session website checks. Earlier 0.4.0 engines lack these features.
 
 ```sh
 USQUE_APP="/Applications/Usque Native.app" ./build.sh app
@@ -42,9 +46,9 @@ For a source build, set `USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS` to your organizatio
 
 ## Connect
 
-1. Open **账号配置** and select **检查注册状态**. Both Mac clients share account settings and may share a running engine. Changing an account or disconnecting can affect both.
-2. For a new Zero Trust account, follow the enrollment prompt or select **添加 Zero Trust 账号**. Enter your team name and sign in through the system authentication window. Keep the callback URL private.
-3. Enable the desired listener under **代理**, then choose **连接** in **概览**. Confirm **监听中** beside the address before configuring another app.
+1. Open **Accounts** and select **Check enrollment**. Both Mac clients share account settings and may share a running engine. Changing an account or disconnecting can affect both.
+2. For a new Zero Trust account, follow the enrollment prompt or select **Add Zero Trust account**. Enter your team name and sign in through the system authentication window. Keep the callback URL private.
+3. Enable the desired listener under **Proxy Settings**, then choose **Connect** in **Overview**. Confirm **Listening** beside the address before configuring another app.
 
 [Zero Trust enrollment](docs/ZERO_TRUST_EXPERIMENTAL.md) is experimental. This client does not install the privileged macOS service. Virtual network mode and Kill Switch depend on that service and the engine's capabilities.
 

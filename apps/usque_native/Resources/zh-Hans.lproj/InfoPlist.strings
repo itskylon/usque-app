@@ -1,0 +1,2 @@
+"NSLocationUsageDescription" = "打开「网络洞察」时，Usque 会获取一次位置，在本机离线匹配起点城市，不保存坐标。";
+"NSLocationWhenInUseUsageDescription" = "打开「网络洞察」时，Usque 会获取一次位置，在本机离线匹配起点城市，不保存坐标。";

@@ -1,0 +1,2 @@
+"NSLocationUsageDescription" = "開啟「網路洞察」時，Usque 會取得一次位置，在這部 Mac 上離線比對起點城市，不儲存座標。";
+"NSLocationWhenInUseUsageDescription" = "開啟「網路洞察」時，Usque 會取得一次位置，在這部 Mac 上離線比對起點城市，不儲存座標。";

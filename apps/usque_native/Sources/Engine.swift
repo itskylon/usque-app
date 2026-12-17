@@ -26,6 +26,8 @@ enum EngineError: LocalizedError {
 actor Engine {
     private let socketPath: String
     private let io = DispatchQueue(label: "usque.native.control", qos: .userInitiated)
+    // A bounded HTTPS probe must not stall status polling or disconnect.
+    private let probeIO = DispatchQueue(label: "usque.native.probe", qos: .utility)
 
     init(socketPath: String) {
         self.socketPath = socketPath
@@ -37,13 +39,13 @@ actor Engine {
         let request = Wire().setting(1, requestID).setting(field, payload)
         let timeout: TimeInterval
         switch field {
-        case 10, 11, 24, 38...40, 42, 50: timeout = 5
+        case 10, 11, 24, 38...40, 42, 50, 55: timeout = 5
         case 23, 26, 34, 35, 49, 51: timeout = 90
         default: timeout = 30
         }
         let path = socketPath
         let response: Wire = try await withCheckedThrowingContinuation { continuation in
-            io.async {
+            (field == 56 ? probeIO : io).async {
                 continuation.resume(with: Result {
                     try ControlSocket.exchange(path: path, request: request.data, timeout: timeout)
                 })

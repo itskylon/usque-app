@@ -94,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let app = NSMenu()
         bar.addItem(withTitle: "Usque Native", action: nil, keyEquivalent: "").submenu = app
         app.addItem(withTitle: L("关于 Usque Native"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(withTitle: L("设置…"), action: #selector(settings), keyEquivalent: ",").target = self
+        app.addItem(withTitle: L("偏好设置…"), action: #selector(settings), keyEquivalent: ",").target = self
         app.addItem(.separator())
         app.addItem(withTitle: L("隐藏 Usque Native"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "q").target = self
@@ -141,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let action = menu.addItem(withTitle: store.actionTitle, action: #selector(toggle), keyEquivalent: "")
         action.target = self
         action.isEnabled = !store.busy && !store.starting && store.session.phase != 8
-        menu.addItem(withTitle: L("设置…"), action: #selector(settings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L("偏好设置…"), action: #selector(settings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "").target = self
     }

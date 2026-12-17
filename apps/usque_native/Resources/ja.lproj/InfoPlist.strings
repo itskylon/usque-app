@@ -1,0 +1,2 @@
+"NSLocationUsageDescription" = "「ネットワーク分析」を開くと、Usque は位置情報を一度だけ取得し、この Mac 上でオフラインで出発地の都市を特定します。座標は保存しません。";
+"NSLocationWhenInUseUsageDescription" = "「ネットワーク分析」を開くと、Usque は位置情報を一度だけ取得し、この Mac 上でオフラインで出発地の都市を特定します。座標は保存しません。";

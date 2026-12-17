@@ -12,7 +12,25 @@ struct ConnectionCard: View {
     let family: String
     let duration: String
     let protection: String
+    let showPath: () -> Void
     let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { scheme == .dark }
+    private func caption(_ darkOpacity: Double) -> Color {
+        dark ? .white.opacity(darkOpacity) : Color(red: 0.33, green: 0.38, blue: 0.47)
+    }
+    private var header: LinearGradient {
+        LinearGradient(colors: dark ? [
+            Color(red: 0.09, green: 0.106, blue: 0.169),
+            Color(red: 0.14, green: 0.16, blue: 0.255),
+            Color(red: 0.216, green: 0.214, blue: 0.342)
+        ] : [
+            Color(red: 0.98, green: 0.99, blue: 1),
+            Color(red: 0.93, green: 0.96, blue: 1),
+            Color(red: 0.86, green: 0.89, blue: 1)
+        ], startPoint: .bottomLeading, endPoint: .topTrailing)
+    }
 
     private var flag: String {
         let code = country.uppercased().unicodeScalars
@@ -22,17 +40,24 @@ struct ConnectionCard: View {
     }
 
     private var indicator: Color {
-        if busy { return Color(red: 1, green: 0.75, blue: 0.40) }
-        return connected ? Color(red: 0.28, green: 0.88, blue: 0.63) : .white.opacity(0.55)
+        if busy { return dark ? Color(red: 1, green: 0.75, blue: 0.40) : .orange }
+        if !connected { return dark ? .white.opacity(0.55) : .secondary }
+        return dark ? Color(red: 0.28, green: 0.88, blue: 0.63) : Color(red: 0.01, green: 0.64, blue: 0.44)
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
+        let button = RoundedRectangle(cornerRadius: 11)
+        let ink = dark ? Color.white : Color(red: 0.10, green: 0.16, blue: 0.28)
+        let blue = Color(red: 0.12, green: 0.36, blue: 0.78)
+        let filled = !dark && !connected && !busy
+        let fill = dark ? Color.white.opacity(connected ? 0.03 : 0.15) : (filled ? blue : .white.opacity(0.7))
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 VStack(alignment: .leading, spacing: 12) {
                     Label(account, systemImage: "person.crop.circle")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(caption(0.72))
                         .lineLimit(1)
                         .help(account)
                     HStack(spacing: 10) {
@@ -44,38 +69,43 @@ struct ConnectionCard: View {
                     }
                     Button(action: action) {
                         HStack(spacing: 8) {
-                            if busy {
-                                ProgressView().controlSize(.small).colorScheme(.dark)
-                            } else {
-                                Image(systemName: connected ? "bolt.slash" : "power")
-                            }
+                            Image(systemName: connected ? "bolt.slash" : "power")
                             Text(actionTitle).fontWeight(.semibold)
                         }
+                        .opacity(busy ? 0 : 1)
                         .lineLimit(1)
                         .padding(.horizontal, 15)
                         .frame(minHeight: 40)
-                        .background(.white.opacity(connected ? 0.03 : 0.15), in: RoundedRectangle(cornerRadius: 11))
-                        .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.22)))
+                        .foregroundStyle(filled ? .white : ink)
+                        .background(fill, in: button)
+                        .overlay(button.stroke(ink.opacity(0.22)))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(busy)
+                    .accessibilityHidden(busy)
+                    .overlay {
+                        if busy { ProgressView().controlSize(.small).accessibilityLabel(status) }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                OrbitGlobe()
+                OrbitGlobe(dark: dark)
                     .frame(maxWidth: 245, maxHeight: .infinity)
                     .accessibilityHidden(true)
+                    .overlay(alignment: .topTrailing) {
+                        Button(action: showPath) { Image(systemName: "map").padding(8) }
+                            .buttonStyle(.plain).foregroundStyle(dark ? .white.opacity(0.86) : blue)
+                            .help(L("查看路径")).accessibilityLabel(L("查看路径")).padding(.top, 5)
+                    }
             }
             .padding(.leading, 21)
             .padding(.trailing, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(LinearGradient(
-                colors: [
-                    Color(red: 0.09, green: 0.106, blue: 0.169),
-                    Color(red: 0.14, green: 0.16, blue: 0.255),
-                    Color(red: 0.216, green: 0.214, blue: 0.342)
-                ], startPoint: .bottomLeading, endPoint: .topTrailing
-            ))
+            .foregroundStyle(ink)
+            .background(header)
+            .overlay(alignment: .bottom) {
+                if !dark { Divider() }
+            }
 
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .top, spacing: 16) {
@@ -85,9 +115,9 @@ struct ConnectionCard: View {
                     metric(L("持续时间"), duration)
                 }
                 Label {
-                    Text(L("断网保护") + "  ").foregroundColor(.white.opacity(0.65)) + Text(protection).fontWeight(.medium)
+                    Text(L("断网保护") + "  ").foregroundColor(caption(0.65)) + Text(protection).fontWeight(.medium)
                 } icon: {
-                    Image(systemName: "shield").foregroundStyle(.white.opacity(0.65))
+                    Image(systemName: "shield").foregroundStyle(caption(0.65))
                 }
                 .lineLimit(1)
                 .font(.system(size: 12))
@@ -97,14 +127,15 @@ struct ConnectionCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 98)
         }
-        .foregroundStyle(.white)
-        .background(Color(red: 0.078, green: 0.094, blue: 0.145))
-        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .foregroundStyle(dark ? Color.white : .primary)
+        .background(dark ? Color(red: 0.078, green: 0.094, blue: 0.145) : .white)
+        .clipShape(shape)
+        .overlay(shape.stroke(.primary.opacity(dark ? 0 : 0.12), lineWidth: 1))
     }
 
     private func metric(_ name: String, _ value: String, numeric: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(name).font(.system(size: 12)).foregroundStyle(.white.opacity(0.67))
+            Text(name).font(.system(size: 12)).foregroundStyle(caption(0.67))
             Text(value.isEmpty ? "—" : value)
                 .font(.system(size: 14, weight: .semibold, design: numeric ? .monospaced : .default))
                 .help(value)
@@ -117,20 +148,27 @@ struct ConnectionCard: View {
 }
 
 private struct OrbitGlobe: View {
+    let dark: Bool
+
     var body: some View {
         Canvas { context, size in
             let radius = min(size.width * 0.39, size.height * 0.43)
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
             let disc = Path(ellipseIn: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius))
-            let ink = Color(red: 0.79, green: 0.79, blue: 1)
+            let ink = dark ? Color(red: 0.79, green: 0.79, blue: 1) : .white
+            let orbit = dark ? ink : Color(red: 0.32, green: 0.42, blue: 0.83)
             context.translateBy(x: center.x, y: center.y)
             context.rotate(by: .radians(-0.46))
             let ring = CGRect(x: -1.325 * radius, y: -0.38 * radius, width: 2.65 * radius, height: 0.76 * radius)
-            context.stroke(Path(ellipseIn: ring), with: .color(ink.opacity(0.62)), lineWidth: 1)
-            context.fill(disc, with: .radialGradient(Gradient(colors: [
+            context.stroke(Path(ellipseIn: ring), with: .color(orbit.opacity(0.62)), lineWidth: 1)
+            context.fill(disc, with: .radialGradient(Gradient(colors: dark ? [
                 Color(red: 0.50, green: 0.49, blue: 0.76),
                 Color(red: 0.275, green: 0.28, blue: 0.45),
                 Color(red: 0.145, green: 0.16, blue: 0.27)
+            ] : [
+                Color(red: 0.79, green: 0.90, blue: 1),
+                Color(red: 0.51, green: 0.64, blue: 0.97),
+                Color(red: 0.32, green: 0.37, blue: 0.78)
             ]), center: CGPoint(x: -radius * 0.18, y: -radius * 0.79), startRadius: 0, endRadius: radius * 1.84))
 
             // The viewing angle determines which part of each parallel faces us.
@@ -149,32 +187,41 @@ private struct OrbitGlobe: View {
                     if step == 0 { grid.move(to: point) } else { grid.addLine(to: point) }
                 }
             }
-            context.stroke(grid, with: .color(ink.opacity(0.37)), lineWidth: 0.8)
-            context.stroke(disc, with: .color(ink.opacity(0.5)), lineWidth: 0.8)
+            context.stroke(grid, with: .color(ink.opacity(dark ? 0.37 : 0.56)), lineWidth: 0.8)
+            context.stroke(disc, with: .color(orbit.opacity(dark ? 0.5 : 0.24)), lineWidth: 0.8)
             context.clip(to: Path(CGRect(x: -2 * radius, y: 0, width: 4 * radius, height: radius)))
+            // Keep the outer orbit blue against the light sky and white across the globe.
+            if !dark { context.clip(to: disc) }
             context.stroke(Path(ellipseIn: ring), with: .color(ink.opacity(0.93)), lineWidth: 1)
         }
+    }
+}
+
+extension Color {
+    static func trafficDownload(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.39, green: 0.84, blue: 0.82) : Color(red: 0.00, green: 0.46, blue: 0.60)
+    }
+    static func trafficUpload(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.98, green: 0.67, blue: 0.45) : Color(red: 0.45, green: 0.32, blue: 0.77)
     }
 }
 
 struct TrafficCard: View {
     let samples: [(down: Double, up: Double)]
     let connected: Bool
+    let showTraffic: () -> Void
     @Environment(\.colorScheme) private var scheme
 
-    private var download: Color {
-        scheme == .dark ? Color(red: 0.39, green: 0.84, blue: 0.82) : Color(red: 0.00, green: 0.46, blue: 0.60)
-    }
-    private var upload: Color {
-        scheme == .dark ? Color(red: 0.98, green: 0.67, blue: 0.45) : Color(red: 0.45, green: 0.32, blue: 0.77)
-    }
-
     var body: some View {
+        let download = Color.trafficDownload(scheme), upload = Color.trafficUpload(scheme)
         let visible = connected ? Array(samples.suffix(60)) : []
         let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
         VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text(L("实时流量")).font(.system(size: 17, weight: .semibold))
+                Button(action: showTraffic) {
+                    Image(systemName: "chart.bar").foregroundStyle(Color.accentColor)
+                }.buttonStyle(.plain).help(L("统计")).accessibilityLabel(L("流量统计"))
                 Spacer()
                 Text(L("最近 60 秒")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
@@ -231,7 +278,7 @@ func byteRate(_ value: Double, compact: Bool = false) -> String {
     return String(format: precision, amount) + " " + units[unit]
 }
 
-private struct TrafficGraph: View {
+struct TrafficGraph: View {
     let samples: [(down: Double, up: Double)]
     let download: Color
     let upload: Color

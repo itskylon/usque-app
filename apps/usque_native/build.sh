@@ -13,6 +13,13 @@ work=$(mktemp -d /private/tmp/usque-native.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 include="$(xcode-select -p)/usr/include/swift"
+# Some standalone 27.x command line tools ship the new SwiftUI @State
+# interface without its compiler plug-in. Respect an explicit SDKROOT.
+if [[ "$sdk" == /Library/Developer/CommandLineTools/* && -d "$(dirname "$sdk")/MacOSX26.sdk" &&
+      ! -f "$(xcode-select -p)/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]] &&
+    grep -q 'macro State()' "$sdk/System/Library/Frameworks/SwiftUICore.framework/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface" 2>/dev/null; then
+    sdk="$(dirname "$sdk")/MacOSX26.sdk"
+fi
 flags=(-swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library -module-cache-path "$out/modules")
 if [[ -f "$include/module.modulemap" && -f "$include/bridging.modulemap" ]] &&
    grep -q 'module SwiftBridging' "$include/module.modulemap" &&
@@ -38,13 +45,13 @@ make_icon() {
     iconutil -c icns "$icons" -o "$work/AppIcon.icns"
 }
 
-plutil -lint Resources/*.lproj/Localizable.strings
+plutil -lint Resources/*.lproj/Localizable.strings Resources/*.lproj/InfoPlist.strings
 if [[ "${1:-app}" == preview || "${1:-app}" == check ]]; then
-    cp -R Resources/*.lproj Resources/TrayLogo.svg "$work/"
+    cp -R Resources/*.lproj Resources/TrayLogo.svg Resources/RouteAtlas.json "$work/"
 fi
 if [[ "${1:-app}" == preview ]]; then
     make_icon
-    swiftc "${flags[@]}" -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
+    swiftc "${flags[@]}" -j 4 -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
     if [[ "${USQUE_PREVIEW_LANGUAGE:-}" == all ]]; then
         for resource in Resources/*.lproj; do
             lang=$(basename "$resource" .lproj)
@@ -63,6 +70,9 @@ else
     src="$work/native"
     target="${CARGO_TARGET_DIR:-$PWD/../../target}"
     export MACOSX_DEPLOYMENT_TARGET=13.0
+    # Stripping build-time proc macros can leave a misaligned LINKEDIT pool on
+    # newer macOS. Keep the normal release strip setting for shipped binaries.
+    export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP="${CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP:-none}"
     cargo build --locked --release --target aarch64-apple-darwin --target-dir "$target" \
         -p usque-engine -p usque-agent
     mkdir -p "$src/MacOS" "$src/Helpers"
@@ -82,7 +92,8 @@ if [[ "${1:-app}" == check ]]; then
     for file in Sources/*.swift; do
         [[ "$file" == Sources/App.swift ]] || files+=("$file")
     done
-    swiftc "${flags[@]}" "${files[@]}" Tests/Integration.swift Tests/Languages.swift Tests/MonitorChecks.swift -o "$work/integration"
+    swiftc "${flags[@]}" -j 4 "${files[@]}" Tests/Integration.swift Tests/Languages.swift Tests/MonitorChecks.swift \
+        Tests/TrafficHistoryChecks.swift Tests/RouteChecks.swift Tests/OriginChecks.swift -o "$work/integration"
     "$work/integration" "$src/MacOS/usque-engine"
     if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
         swiftc "${flags[@]}" Sources/{Engine,Wire,Localization}.swift Tests/Smoke.swift -o "$work/smoke"
@@ -96,7 +107,7 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 plutil -lint Info.plist
 cp Info.plist "$contents/"
-cp -R Resources/*.lproj Resources/TrayLogo.svg "$contents/Resources/"
+cp -R Resources/*.lproj Resources/TrayLogo.svg Resources/RouteAtlas.json "$contents/Resources/"
 cp "$work/AppIcon.icns" "$contents/Resources/"
 cp ../../LICENSE.md "$contents/Resources/"
 for part in MacOS/usque-engine Helpers/usque-agent; do

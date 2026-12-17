@@ -11,6 +11,7 @@ struct MonitorCards: View {
     @ObservedObject var monitor: NetworkMonitor
     let session: Session
     let account: Wire
+    var onPath: ((TestSite) -> Void)?
     @State private var editing = false
     @State private var detail: TestSite?
     private var ports: TunnelPorts { TunnelPorts(session) }
@@ -28,7 +29,9 @@ struct MonitorCards: View {
             }
         }
         .sheet(isPresented: $editing) { ManageSites(monitor: monitor) }
-        .sheet(item: $detail) { site in TimingDetails(monitor: monitor, site: site) }
+        .sheet(item: $detail) { site in
+            TimingDetails(monitor: monitor, site: site, onPath: session.connected ? onPath : nil)
+        }
         #if !UI_CHECK
         .task(id: schedule) {
             monitor.stop()

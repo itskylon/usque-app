@@ -1,0 +1,2 @@
+"NSLocationUsageDescription" = "네트워크 분석을 열 때 Usque가 위치를 한 번 확인하고 이 Mac에서 오프라인으로 출발 도시를 찾습니다. 좌표는 저장하지 않습니다.";
+"NSLocationWhenInUseUsageDescription" = "네트워크 분석을 열 때 Usque가 위치를 한 번 확인하고 이 Mac에서 오프라인으로 출발 도시를 찾습니다. 좌표는 저장하지 않습니다.";

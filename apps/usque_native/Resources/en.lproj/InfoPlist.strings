@@ -1,0 +1,2 @@
+"NSLocationUsageDescription" = "Usque uses your location once when you open Network Insights to identify the starting city on this Mac. Coordinates are matched offline and never saved.";
+"NSLocationWhenInUseUsageDescription" = "Usque uses your location once when you open Network Insights to identify the starting city on this Mac. Coordinates are matched offline and never saved.";

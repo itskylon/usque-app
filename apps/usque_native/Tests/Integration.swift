@@ -27,6 +27,9 @@ import Foundation
         print("PASS menu download, upload, idle, missing and stale rates")
         try checkLanguages()
         try await checkMonitor()
+        try checkTrafficHistory()
+        try checkRoutes()
+        try await checkOrigin()
         guard EnrollmentAuthorization.team(" KnWork ") == "knwork",
               EnrollmentAuthorization.team("knwork.example") == nil,
               EnrollmentAuthorization.team("-knwork") == nil else { throw EngineError.invalidResponse }
@@ -91,6 +94,13 @@ import Foundation
             print("PASS stale recovery and idle action guard")
         }
         let active = store.accountID
+        let usage = try await TrafficReport.load(engine: engine, profile: active, period: .week)
+        precondition(usage.bytes == nil)
+        let cleared = try await TrafficReport.load(engine: engine, profile: active, period: .week, clear: true)
+        precondition(cleared.bytes == nil)
+        let unavailable = try await engine.call(56, Wire().setting(1, active).setting(2, "https://example.com/"))
+        precondition(unavailable.message(32)?.string(7) == "unavailable")
+        print("PASS isolated traffic history and disconnected website probe")
         let extraID = UUID().uuidString.lowercased()
         let extra = store.profile.setting(1, extraID).setting(2, "Temporary")
         _ = try await engine.call(15, Wire().setting(1, extra))
