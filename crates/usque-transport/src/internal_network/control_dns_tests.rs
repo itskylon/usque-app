@@ -1,4 +1,4 @@
-//! Registration refresh exercises real DNS framing over memory streams only.
+//! Registration and site probes exercise real DNS framing over memory streams only.
 use super::*;
 use std::{
     io,
@@ -42,6 +42,7 @@ impl crate::tcp::TcpIo for MemoryStream {
 struct Peer {
     calls: AtomicUsize,
     fail: bool,
+    public_answers: bool,
 }
 #[async_trait::async_trait]
 impl TcpDialer for Peer {
@@ -53,12 +54,23 @@ impl TcpDialer for Peer {
         class: FlowClass,
     ) -> Result<TcpStream, DialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.public_answers && class == FlowClass::Business {
+            if target == TcpTarget::address("8.8.8.8:443".parse().unwrap()) {
+                return Err(DialError::Refused);
+            }
+            assert_eq!(
+                target,
+                TcpTarget::address("[2606:4700:4700::1111]:443".parse().unwrap())
+            );
+            return Ok(Box::new(MemoryStream(tokio::io::duplex(256).0)));
+        }
         assert_eq!(target, TcpTarget::address("1.1.1.1:53".parse().unwrap()));
         assert_eq!(class, FlowClass::Dns);
         if self.fail {
             return Err(DialError::Refused);
         }
         let (client, mut server) = tokio::io::duplex(4096);
+        let public = self.public_answers;
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let work = async {
@@ -81,11 +93,17 @@ impl TcpDialer for Peer {
                     let ipv6 = kind == [0, 28];
                     assert!(ipv6 || kind == [0, 1]);
                     let answer = if ipv6 {
-                        "2001:db8::10"
-                            .parse::<std::net::Ipv6Addr>()
-                            .unwrap()
-                            .octets()
-                            .to_vec()
+                        (if public {
+                            "2606:4700:4700::1111"
+                        } else {
+                            "2001:db8::10"
+                        })
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                        .octets()
+                        .to_vec()
+                    } else if public {
+                        vec![8; 4]
                     } else {
                         vec![198, 51, 100, 10]
                     };
@@ -161,6 +179,7 @@ async fn control_refresh_uses_only_private_dns_and_fixed_https_port_in_every_fro
         let peer = Arc::new(Peer {
             calls: AtomicUsize::new(0),
             fail: false,
+            public_answers: false,
         });
         let (network, _health) = network(peer.clone(), mode);
         let result = network
@@ -184,6 +203,7 @@ async fn failed_or_cancelled_control_dns_never_substitutes_another_resolver() {
     let peer = Arc::new(Peer {
         calls: AtomicUsize::new(0),
         fail: true,
+        public_answers: false,
     });
     let (network, _health) = network(peer.clone(), usque_core::ProxyDnsMode::System);
     assert_eq!(
@@ -207,4 +227,56 @@ async fn failed_or_cancelled_control_dns_never_substitutes_another_resolver() {
         Err(DirectoryError::Cancelled)
     );
     assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn site_probe_records_only_the_successful_public_dial_and_never_uses_system_dns() {
+    for public_answers in [false, true] {
+        let peer = Arc::new(Peer {
+            calls: AtomicUsize::new(0),
+            fail: false,
+            public_answers,
+        });
+        let (network, _health) = network(peer.clone(), usque_core::ProxyDnsMode::System);
+        let observation = site_probe::Observation::default();
+        let dial = network
+            .connect_host(
+                (usque_core::REGISTRATION_API_HOST, 443),
+                &CancellationToken::new(),
+                Instant::now() + std::time::Duration::from_secs(3),
+                None,
+                HttpsPurpose::SiteProbe(&observation),
+            )
+            .await;
+        if public_answers {
+            assert!(dial.is_ok());
+            assert_eq!(
+                observation.peer.get(),
+                Some(&"2606:4700:4700::1111".parse().unwrap())
+            );
+        } else {
+            assert!(matches!(dial, Err(InternalHttpError::Dns)));
+            assert!(observation.peer.get().is_none());
+        }
+        let attempts = peer.calls.load(Ordering::SeqCst);
+        assert!(attempts > 0);
+        // Even an explicit lookup must never send a private target to ip.sb.
+        assert!(
+            network
+                .probe_geo(
+                    Some("10.1.2.3".parse().unwrap()),
+                    &CancellationToken::new(),
+                    HttpsPurpose::SiteLocation,
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(peer.calls.load(Ordering::SeqCst), attempts);
+        network.cancellation.cancel();
+        assert!(matches!(
+            network.probe_site("https://example.org/", true).await,
+            Err("stale")
+        ));
+        assert_eq!(peer.calls.load(Ordering::SeqCst), attempts);
+    }
 }

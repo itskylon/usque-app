@@ -118,7 +118,7 @@ pub use h3::{
     H3Driver, H3MigrationHandle, H3MigrationResult, H3ReceiveHalf, H3SendHalf, H3Tunnel, connect_h3,
 };
 pub use http_proxy::HttpProxyRuntime;
-pub use internal_network::{InternalNetwork, SubscriptionFetchError};
+pub use internal_network::{InternalNetwork, SiteMeasurement, SubscriptionFetchError};
 #[cfg(feature = "wireguard")]
 pub mod proton_vpn;
 pub use l4::performance::{TunWriteObserver, TunWriteSample};

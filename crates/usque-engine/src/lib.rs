@@ -85,6 +85,8 @@ mod proxy_network;
 mod routing;
 mod scenarios;
 mod sensitive_output;
+mod session_site_probe;
+mod traffic_history;
 mod vpngate;
 #[cfg(test)]
 mod vpngate_connection_tests;
@@ -240,6 +242,7 @@ pub struct ControlServiceState {
     #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     event_sequence: AtomicU64,
     endpoint_subscriptions: endpoint_subscriptions::EndpointSubscriptionRuntime,
+    traffic_history: Arc<traffic_history::Store>,
     #[cfg(test)]
     remote_license_unbinds: Mutex<Vec<Uuid>>,
     /// Scripted outcome of the online credential check an import performs, so
@@ -661,6 +664,7 @@ impl ControlService {
                     Arc::clone(chain_cipher.as_ref().expect("desktop cipher")),
                 )),
                 store,
+                traffic_history: traffic_history::Store::open(&profile_dir, &config),
                 config: RwLock::new(config),
                 state: Arc::new(Mutex::new(StateMachine::default())),
                 mutation_lock: Arc::new(Mutex::new(())),
@@ -1034,6 +1038,7 @@ impl ControlService {
             last_proxy_performance: ProxyPerformanceSnapshot::default(),
             runtime,
         });
+        self.start_traffic_sampling().await;
         self.install_network_quality_source(quality_source).await;
         self.apply_hot_profile_state(&applied).await;
         *self.session_profile.lock().await = Some(applied.clone());
@@ -1255,6 +1260,11 @@ impl ControlService {
                     Box::pin(self.endpoint_subscription_command(request)).await?,
                 ))
             }
+            control_request::Payload::TrafficHistory(request) => {
+                Ok(control_response::Payload::TrafficHistory(
+                    Box::pin(self.traffic_history(request)).await?,
+                ))
+            }
             control_request::Payload::ProtonVpn(request) => {
                 Ok(control_response::Payload::ProtonVpn(
                     Box::pin(self.proton_vpn_command(request)).await?,
@@ -1292,10 +1302,17 @@ impl ControlService {
                 )))
             }
             control_request::Payload::GetStatus(request) => {
-                let (snapshot, dns) = self.read_status(request.include_session_dns).await;
+                let (snapshot, dns, colo) = self.read_status(request).await;
                 let mut status = self.snapshot_with_quality_to_proto(&snapshot);
                 status.session_dns = dns;
+                if let (Some(colo), Some(quality)) = (colo, status.network_quality.as_deref_mut()) {
+                    colo.attach(quality);
+                }
                 Ok(control_response::Payload::Status(Box::new(status)))
+            }
+            control_request::Payload::SessionSiteProbe(request) => {
+                let probe = Box::pin(self.session_site_probe(request)).await;
+                Ok(control_response::Payload::SessionSiteProbe(Box::new(probe)))
             }
             control_request::Payload::ListProfiles(request) => {
                 let catalog = if request.metadata_only {
@@ -1642,13 +1659,17 @@ impl ControlService {
     }
 
     pub(crate) async fn status_snapshot(&self) -> ConnectionSnapshot {
-        self.read_status(false).await.0
+        self.read_status(v1::GetStatusRequest::default()).await.0
     }
 
     async fn read_status(
         &self,
-        include_session_dns: bool,
-    ) -> (ConnectionSnapshot, Option<v1::SessionDns>) {
+        request: v1::GetStatusRequest,
+    ) -> (
+        ConnectionSnapshot,
+        Option<v1::SessionDns>,
+        Option<network_quality::HandshakeColo>,
+    ) {
         #[cfg(windows)]
         let platform_recovery_pending = self.windows_recovery.lock().await.pending.is_some();
         #[cfg(not(windows))]
@@ -1823,28 +1844,29 @@ impl ControlService {
             });
         }
         // Read under the same lock as the snapshot. Never attach the previous
-        // account's resolver to a replacement session or a disconnect event.
-        let dns = if include_session_dns
-            && matches!(
-                snapshot.phase,
-                ConnectionPhase::Connected | ConnectionPhase::Degraded
-            ) {
-            #[cfg(target_os = "macos")]
-            {
-                data_plane
-                    .as_ref()
-                    .filter(|active| {
-                        active.session_generation
-                            != self.superseded_session_generation.load(Ordering::Acquire)
-                            && matches!(active.runtime.health(), RuntimeHealth::Connected { .. })
-                    })
-                    .map(|active| active.dns_policy.session_dns(&active.profile))
-            }
-            #[cfg(not(target_os = "macos"))]
-            None
-        } else {
-            None
-        };
+        // account's resolver or handshake to a replacement or disconnect event.
+        let live = data_plane.as_ref().filter(|active| {
+            (request.include_session_dns || request.include_handshake_colo)
+                && matches!(
+                    snapshot.phase,
+                    ConnectionPhase::Connected | ConnectionPhase::Degraded
+                )
+                && active.session_generation
+                    != self.superseded_session_generation.load(Ordering::Acquire)
+                && matches!(active.runtime.health(), RuntimeHealth::Connected { .. })
+        });
+        #[cfg(target_os = "macos")]
+        let dns = live
+            .filter(|_| request.include_session_dns)
+            .map(|active| active.dns_policy.session_dns(&active.profile));
+        #[cfg(not(target_os = "macos"))]
+        let dns = None;
+        let colo = live
+            .filter(|_| request.include_handshake_colo)
+            .and_then(|active| {
+                let quality = active.runtime.subscribe_network_quality();
+                network_quality::HandshakeColo::capture(&quality.borrow())
+            });
         #[cfg(target_os = "macos")]
         {
             // A reconnect can still own the old proxy lease while its shutdown
@@ -1866,7 +1888,7 @@ impl ControlService {
                 .await;
             }
         }
-        (snapshot, dns)
+        (snapshot, dns, colo)
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
@@ -3460,6 +3482,7 @@ impl ControlService {
             last_proxy_performance: ProxyPerformanceSnapshot::default(),
             runtime,
         });
+        self.start_traffic_sampling().await;
         self.install_network_quality_source(quality_source).await;
         // Location is diagnostic: report Connected immediately and fill ip.sb
         // later, matching the Android runtime. Probe failure must not delay or
@@ -3669,6 +3692,7 @@ impl ControlService {
             }
         }
         let cleanup_owner = if let Some(mut active) = data_plane.take() {
+            self.traffic_history.finish(&active);
             let evidence = connection_evidence::ConnectionEvidence::active(
                 &active,
                 self.state.lock().await.snapshot().clone(),
@@ -3710,6 +3734,7 @@ impl ControlService {
         if !defer_cleanup {
             self.start_queued_shutdown().await;
         }
+        let _ = self.traffic_history.flush().await;
         Ok(snapshot)
     }
 
@@ -3853,6 +3878,7 @@ impl ControlService {
                 .is_some_and(|active| active.runtime.requires_agent_reattach())
             {
                 let mut active = data_plane.take().expect("checked active data plane");
+                self.traffic_history.sample(&active);
                 if let Err(error) = active.runtime.detach_for_agent_reattach().await {
                     *data_plane = Some(active);
                     drop(data_plane);
@@ -3987,13 +4013,14 @@ impl ControlService {
         if let Some(cipher) = &self.chain_cipher {
             cipher.reset_session_key();
         }
+        let history = self.traffic_history.clear_all().await;
         self.maintenance.clear_local_state().await?;
         self.endpoint_subscriptions
             .cancel_active_tasks_and_clear()
             .await?;
         *self.settings.lock().await = Default::default();
         self.settings_tx.send_replace(0);
-        Ok(())
+        history
     }
 
     async fn load_warp_identity(
@@ -5385,7 +5412,9 @@ impl ControlService {
             next.pending_identity_deletions.push(id);
         }
         self.persist(next).await?;
-        self.reap_pending_identity_deletions_locked().await
+        let history = self.traffic_history.erase(id, false).await;
+        self.reap_pending_identity_deletions_locked().await?;
+        history
     }
 
     async fn set_active_profile(&self, id: Uuid) -> Result<(), ControlServiceError> {
@@ -5714,6 +5743,8 @@ pub enum ControlServiceError {
     VpnGateOwnerStale,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("could not update local traffic history")]
+    TrafficHistoryStorage,
     #[error("the requested feature is not available yet: {0}")]
     FeatureUnavailable(&'static str),
     #[error("invalid profile configuration: {0}")]
@@ -5877,6 +5908,7 @@ impl ControlServiceError {
             ),
             Self::ScenarioUnavailable(code) => (*code, true),
             Self::InvalidRequest(_) | Self::InvalidConfiguration(_) => ("INVALID_ARGUMENT", false),
+            Self::TrafficHistoryStorage => ("TRAFFIC_HISTORY_STORAGE", true),
             Self::InvalidDirectDnsConfiguration { code, .. } => (*code, false),
             Self::InvalidWarpDnsConfiguration { code, .. } => (*code, false),
             Self::InvalidProxyAuth(_) => ("CONFIGURATION_INVALID", false),
@@ -7250,6 +7282,10 @@ fn exit_to_proto(exit: &ExitInfo) -> v1::ExitInfo {
 }
 
 fn location_to_proto(location: &usque_core::GeoLocation) -> v1::GeoLocation {
+    let coordinates = location
+        .latitude
+        .zip(location.longitude)
+        .filter(|(lat, lon)| (-90.0..=90.0).contains(lat) && (-180.0..=180.0).contains(lon));
     v1::GeoLocation {
         ip: location.ip.to_string(),
         country_code: location.country_code.clone().unwrap_or_default(),
@@ -7259,11 +7295,44 @@ fn location_to_proto(location: &usque_core::GeoLocation) -> v1::GeoLocation {
         // Preserve the legacy wire field without advertising a remote asset.
         flag_url: String::new(),
         flag_svg: location.flag_svg.clone().unwrap_or_default(),
+        lat_e5_plus_90: coordinates.map(|(lat, _)| ((lat + 90.0) * 100_000.0).round() as u32),
+        lon_e5_plus_180: coordinates.map(|(_, lon)| ((lon + 180.0) * 100_000.0).round() as u32),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_coordinates_are_bounded_paired_and_excluded_from_json() {
+        let mut geo = usque_core::GeoLocation {
+            ip: "192.0.2.2".parse().unwrap(),
+            latitude: Some(-33.8688),
+            longitude: Some(151.2093),
+            country_code: None,
+            country: None,
+            region: None,
+            city: None,
+            organization: None,
+            timezone: None,
+            flag_svg: None,
+        };
+        let wire = super::location_to_proto(&geo);
+        assert_eq!(wire.lat_e5_plus_90, Some(5_613_120));
+        assert_eq!(wire.lon_e5_plus_180, Some(33_120_930));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(!json.contains("e5_plus"));
+        for (lat, lon) in [
+            (Some(91.0), Some(0.0)),
+            (None, Some(11.25)),
+            (Some(-30.0), Some(f64::NAN)),
+        ] {
+            geo.latitude = lat;
+            geo.longitude = lon;
+            let wire = super::location_to_proto(&geo);
+            assert_eq!((wire.lat_e5_plus_90, wire.lon_e5_plus_180), (None, None));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn failed_loopback_endpoint_replies_on_engine_worker() {
@@ -8807,6 +8876,7 @@ mod tests {
                     "status",
                     control_request::Payload::GetStatus(v1::GetStatusRequest {
                         include_session_dns,
+                        ..Default::default()
                     }),
                 ))
                 .await;

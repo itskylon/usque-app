@@ -681,6 +681,13 @@ pub(crate) async fn connect_h2_with_cancellation(
         if response.status() != StatusCode::OK {
             return Err(TransportError::ConnectRejected(response.status()));
         }
+        quality.observe_handshake_colo(
+            response
+                .headers()
+                .get_all("cf-ray")
+                .iter()
+                .map(|value| value.as_bytes()),
+        );
         if let Some(attempt) = attempt {
             attempt.record(
                 ConnectionEventType::MasqueAccepted,

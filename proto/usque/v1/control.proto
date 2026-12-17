@@ -493,6 +493,10 @@ message GeoLocation {
   string city = 5;
   string flag_url = 6;
   string flag_svg = 7;
+  // Optional IP geolocation, not the user's device location. Offset before
+  // multiplying by 100000 so a varint-only client can decode both hemispheres.
+  optional uint32 lat_e5_plus_90 = 8;
+  optional uint32 lon_e5_plus_180 = 9;
 }
 
 message ExitInfo {
@@ -781,6 +785,7 @@ message L4QueueSnapshot {
 message Empty {}
 message GetStatusRequest {
   bool include_session_dns = 1;
+  bool include_handshake_colo = 2;
 }
 message GetCapabilitiesRequest {}
 message ImportLegacyProfilesRequest {
@@ -1194,6 +1199,9 @@ message NetworkQualitySnapshot {
   repeated NetworkQualitySample samples = 9;
   UdpSocketReceiveSnapshot udp_socket_receive = 10;
   TransportPerformance transport_performance = 11;
+  // Optional three-letter colo hint from the active CONNECT-IP handshake.
+  // Empty when unavailable. This does not describe a route or an exit IP.
+  string handshake_colo = 12;
 }
 
 message UdpSocketReceiveSnapshot {
@@ -1434,6 +1442,48 @@ message NetworkSettingsState {
   repeated string persisted_operation_ids = 12;
 }
 
+// History is opt-in on the wire: bulk data never travels with normal
+// connection snapshots, diagnostics or events.
+message TrafficHistoryRequest {
+  string profile_id = 1; // Must still be the current account.
+  bool clear = 2; // Confirm in the client before sending.
+  uint64 since_unix_seconds = 3; // Inclusive, rounded down to the bucket boundary.
+}
+
+message TrafficBucket {
+  uint64 start_unix_seconds = 1; // Aligned to the Unix epoch.
+  uint64 bytes_received = 2;
+  uint64 bytes_sent = 3;
+  bool partial = 4; // A gap or counter reset occurred in this interval.
+}
+
+message TrafficHistory {
+  string profile_id = 1;
+  repeated TrafficBucket buckets = 2; // Sparse, ascending; an absent bucket was not sampled.
+  uint64 first_observed_unix_seconds = 3;
+  bool storage_degraded = 4;
+  uint32 bucket_seconds = 5;
+  uint64 sampled_at_unix_seconds = 6;
+}
+
+// Explicit, single-session measurement. Never part of events or diagnostics.
+message SessionSiteProbeRequest {
+  string profile_id = 1;
+  string url = 2; // Public HTTPS host/path only, without credentials or query.
+  string connection_instance_id = 3;
+  bool locate_target = 4; // Opt in to IP geolocation through the same exit.
+}
+
+message SessionSiteProbe {
+  string profile_id = 1;
+  string connection_instance_id = 2;
+  uint32 http_status = 3;
+  uint64 ttfb_microseconds = 4;
+  string target_ip = 5; // Actual selected public endpoint, never a DNS guess.
+  GeoLocation target_location = 6;
+  string error = 7; // Empty for any valid HTTP response, including 4xx and 5xx.
+}
+
 message ControlRequest {
   string request_id = 1;
   // 19 was PauseCaptivePortalRequest (removed).
@@ -1483,6 +1533,8 @@ message ControlRequest {
     ProtonVpnRequest proton_vpn = 52;
     ScenarioRequest scenario = 53;
     EndpointSubscriptionRequest endpoint_subscription = 54;
+    TrafficHistoryRequest traffic_history = 55;
+    SessionSiteProbeRequest session_site_probe = 56;
   }
 }
 
@@ -1545,6 +1597,8 @@ message ControlResponse {
     ProtonVpnResponse proton_vpn = 28;
     ScenarioResponse scenario = 29;
     EndpointSubscriptionResponse endpoint_subscription = 30;
+    TrafficHistory traffic_history = 31;
+    SessionSiteProbe session_site_probe = 32;
   }
 }
 

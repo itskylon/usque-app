@@ -292,6 +292,7 @@ fn goaway_preserves_an_accepted_open_connect_stream() {
             &[
                 quiche::h3::Header::new(b":status", b"200"),
                 quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+                quiche::h3::Header::new(b"cf-ray", b"0123456789abcdef-SIN"),
             ],
             false,
         )
@@ -301,6 +302,11 @@ fn goaway_preserves_an_accepted_open_connect_stream() {
     let mut control = ConnectIpControlPlane::new(control_tx);
     let mut accepted = false;
     let mut goaway = GoAwayState::default();
+    let quality = NetworkQualityTelemetry::default();
+    quality.begin_connection(
+        usque_core::Transport::Http3,
+        usque_core::AddressFamily::Ipv4,
+    );
     process_http3_events(
         &mut client_h3,
         &mut client,
@@ -308,9 +314,16 @@ fn goaway_preserves_an_accepted_open_connect_stream() {
         &mut accepted,
         &mut control,
         &mut goaway,
+        &quality,
     )
     .unwrap();
     assert!(accepted);
+    assert_eq!(
+        crate::NetworkQualitySampler::new(quality.clone())
+            .sample()
+            .current_handshake_colo(),
+        Some(*b"SIN")
+    );
     server_h3.send_goaway(&mut server, stream + 4).unwrap();
     settle(&mut client, &mut server);
     let result = process_http3_events(
@@ -320,6 +333,7 @@ fn goaway_preserves_an_accepted_open_connect_stream() {
         &mut accepted,
         &mut control,
         &mut goaway,
+        &quality,
     );
     assert!(result.is_ok());
     assert!(goaway.deadline.is_some());

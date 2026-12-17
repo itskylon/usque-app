@@ -1054,6 +1054,7 @@ async fn drive_h3_actor(
                     &mut response_accepted,
                     &mut control,
                     &mut goaway,
+                    quality,
                 )?;
                 if !response_was_accepted
                     && response_accepted
@@ -1500,6 +1501,7 @@ fn process_http3_events(
     response_accepted: &mut bool,
     control: &mut ConnectIpControlPlane,
     goaway: &mut GoAwayState,
+    quality: &NetworkQualityTelemetry,
 ) -> Result<(), TransportError> {
     let mut body = [0u8; 4_096];
     loop {
@@ -1513,6 +1515,13 @@ fn process_http3_events(
             )) if Some(stream_id) == request_stream_id => {
                 if let Some(status) = response_status(&list)? {
                     if (200..300).contains(&status) {
+                        if !*response_accepted {
+                            quality.observe_handshake_colo(
+                                list.iter()
+                                    .filter(|header| header.name().eq_ignore_ascii_case(b"cf-ray"))
+                                    .map(NameValue::value),
+                            );
+                        }
                         *response_accepted = true;
                     } else if status >= 200 {
                         return Err(TransportError::Http3ConnectRejected(status));

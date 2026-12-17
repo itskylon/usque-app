@@ -69,6 +69,7 @@ pub(crate) enum PreparedRoutingUpdate {
 #[cfg(test)]
 pub(crate) struct HarnessRuntime {
     pub(crate) timeline: usque_transport::ConnectionTelemetry,
+    pub(crate) traffic: TrafficSnapshot,
     pub(crate) disable_quic: bool,
     pub(crate) traffic_policy_updates: u32,
     pub(crate) routing_policy: usque_transport::GeoDirectPolicy,
@@ -120,6 +121,7 @@ impl HarnessRuntime {
         listeners.extend(http_listeners.iter().copied());
         Self {
             timeline: usque_transport::ConnectionTelemetry::default(),
+            traffic: TrafficSnapshot::default(),
             path: RuntimePath {
                 transport: usque_core::Transport::Http3,
                 endpoint_family: usque_core::AddressFamily::Ipv4,
@@ -468,7 +470,7 @@ impl ActiveRuntime {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Vpn(runtime) => runtime.statistics(),
             #[cfg(test)]
-            Self::Harness(_) => TrafficSnapshot::default(),
+            Self::Harness(runtime) => runtime.traffic,
         }
     }
 

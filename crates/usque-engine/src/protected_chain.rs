@@ -214,6 +214,7 @@ impl ControlService {
             .await
             .take()
             .expect("serialized protected session");
+        self.traffic_history.sample(&active);
         #[cfg(target_os = "linux")]
         {
             active.session_generation = self.next_session_generation();
@@ -391,6 +392,7 @@ impl ControlService {
         *self.session_profile.lock().await = Some(target.clone());
         *self.session_congestion_control.lock().await =
             Some((target.id, target.congestion_control));
+        self.start_traffic_sampling().await;
         self.install_network_quality_source(quality).await;
         self.publish_settings_runtime(Some(target.clone()), Some(generation))
             .await;

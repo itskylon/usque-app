@@ -22,16 +22,33 @@ fn main() {
     config.field_attribute(".usque.v1.ConnectionSnapshot.session_dns", "#[serde(skip)]");
     config.field_attribute(".usque.v1.SessionDns.servers", "#[serde(skip)]");
     config.field_attribute(
+        ".usque.v1.NetworkQualitySnapshot.handshake_colo",
+        "#[serde(skip)]",
+    );
+    config.field_attribute(
+        ".usque.v1.GetStatusRequest.include_handshake_colo",
+        "#[serde(default)]",
+    );
+    config.field_attribute(
         ".usque.v1.GetStatusRequest.include_session_dns",
         "#[serde(default)]",
     );
     for field in [
+        ".usque.v1.GeoLocation.lat_e5_plus_90",
+        ".usque.v1.GeoLocation.lon_e5_plus_180",
+        ".usque.v1.TrafficHistory.buckets",
+        ".usque.v1.SessionSiteProbeRequest.url",
+        ".usque.v1.SessionSiteProbe.target_ip",
+        ".usque.v1.SessionSiteProbe.target_location",
         ".usque.v1.ProtonVpnRequest.sensitive_input",
         ".usque.v1.ProtonVpnResponse.sensitive_handoff",
     ] {
         config.field_attribute(field, "#[serde(skip)]");
     }
     config.skip_debug([
+        ".usque.v1.TrafficHistory",
+        ".usque.v1.SessionSiteProbeRequest",
+        ".usque.v1.SessionSiteProbe",
         ".usque.v1.SessionDns",
         ".usque.v1.SensitiveClipboardValue",
         ".usque.v1.ProtonVpnRequest",
@@ -49,6 +66,7 @@ fn main() {
     config.boxed(".usque.v1.ControlResponse.payload.network_settings");
     config.boxed(".usque.v1.EventEnvelope.payload.network_settings_changed");
     config.boxed(".usque.v1.ControlResponse.payload.status");
+    config.boxed(".usque.v1.ControlResponse.payload.session_site_probe");
     config.boxed(".usque.v1.ControlResponse.payload.profile");
     config.boxed(".usque.v1.ControlResponse.payload.reconfigure");
     config.boxed(".usque.v1.ControlResponse.payload.connection_timeline");

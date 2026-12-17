@@ -11,6 +11,30 @@ pub(crate) fn disconnected_snapshot() -> NetworkQualitySnapshot {
     NetworkQualitySampler::new(NetworkQualityTelemetry::default()).sample()
 }
 
+/// Only an explicit status read can attach the live runtime's handshake hint.
+/// The quality relay can lag or change between reading the session and encoding it.
+pub(crate) struct HandshakeColo {
+    connection: usque_transport::ConnectionInstanceId,
+    code: [u8; 3],
+}
+
+impl HandshakeColo {
+    pub(crate) fn capture(snapshot: &NetworkQualitySnapshot) -> Option<Self> {
+        Some(Self {
+            connection: snapshot.connection_id?,
+            code: snapshot.current_handshake_colo()?,
+        })
+    }
+
+    pub(crate) fn attach(self, quality: &mut v1::NetworkQualitySnapshot) {
+        if quality.connection_instance_id == self.connection.0.to_string()
+            && self.code.iter().all(u8::is_ascii_uppercase)
+        {
+            quality.handshake_colo = self.code.into_iter().map(char::from).collect();
+        }
+    }
+}
+
 pub(crate) fn snapshot_payload(
     snapshot: &NetworkQualitySnapshot,
     enabled: bool,
@@ -76,6 +100,7 @@ pub(crate) fn snapshot_to_proto(snapshot: &NetworkQualitySnapshot) -> v1::Networ
         .saturating_add(metric_raw_u64(&snapshot.loss.datagram_receive_drops));
 
     v1::NetworkQualitySnapshot {
+        handshake_colo: String::new(),
         transport_performance: snapshot
             .transport_performance
             .as_ref()
@@ -488,6 +513,49 @@ mod tests {
     use usque_core::{AddressFamily, Transport};
 
     use super::*;
+
+    #[test]
+    fn handshake_colo_status_wire_is_append_only() {
+        let legacy = usque_ipc::encode_frame(&v1::GetStatusRequest::default()).unwrap();
+        assert!(legacy[4..].is_empty());
+        let request = v1::GetStatusRequest {
+            include_handshake_colo: true,
+            ..Default::default()
+        };
+        assert_eq!(&usque_ipc::encode_frame(&request).unwrap()[4..], &[16, 1]);
+        let quality = v1::NetworkQualitySnapshot {
+            handshake_colo: "SIN".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            &usque_ipc::encode_frame(&quality).unwrap()[4..],
+            b"\x62\x03SIN"
+        );
+    }
+
+    #[test]
+    fn handshake_colo_is_opt_in_and_bound_to_one_quality_instance() {
+        let telemetry = NetworkQualityTelemetry::default();
+        telemetry.begin_connection(Transport::Http3, AddressFamily::Ipv4);
+        let mut sampler = NetworkQualitySampler::new(telemetry.clone());
+        let live = sampler.sample();
+        assert!(HandshakeColo::capture(&live).is_none());
+        let hint = || HandshakeColo {
+            connection: live.connection_id.unwrap(),
+            code: *b"HKG",
+        };
+        let mut quality = snapshot_to_proto(&live);
+        assert!(quality.handshake_colo.is_empty());
+        hint().attach(&mut quality);
+        assert_eq!(quality.handshake_colo, "HKG");
+        assert!(!serde_json::to_string(&quality).unwrap().contains("HKG"));
+
+        telemetry.begin_connection(Transport::Http2, AddressFamily::Ipv6);
+        let mut next = snapshot_to_proto(&sampler.sample());
+        hint().attach(&mut next);
+        assert!(next.handshake_colo.is_empty());
+        assert!(HandshakeColo::capture(&disconnected_snapshot()).is_none());
+    }
 
     #[test]
     fn disabled_build_omits_quality_payload_even_with_a_live_source() {

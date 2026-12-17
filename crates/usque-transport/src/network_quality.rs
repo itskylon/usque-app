@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
@@ -339,6 +339,7 @@ pub struct NetworkQualitySnapshot {
     pub direct_gateway: Option<crate::DirectGatewaySnapshot>,
     pub sampled_at: Instant,
     pub connection_id: Option<ConnectionInstanceId>,
+    selected_handshake: Option<SelectedHandshake>,
     pub transport: Option<Transport>,
     pub endpoint_family: Option<AddressFamily>,
     pub level: NetworkQualityLevel,
@@ -354,6 +355,43 @@ pub struct NetworkQualitySnapshot {
     pub direct_dns: DirectDnsQuality,
     pub h2_flow_control: H2FlowControlQuality,
     pub samples: Vec<NetworkQualitySample>,
+}
+
+// A quality sample can outlive its bearing attempt by a sampling interval.
+// Keep neither the runtime nor old locations alive in the published snapshot.
+#[derive(Debug, Clone)]
+struct SelectedHandshake {
+    source: Weak<NetworkQualityTelemetryInner>,
+    connection: ConnectionInstanceId,
+}
+
+impl PartialEq for SelectedHandshake {
+    fn eq(&self, other: &Self) -> bool {
+        self.connection == other.connection && self.source.ptr_eq(&other.source)
+    }
+}
+
+impl Eq for SelectedHandshake {}
+
+impl NetworkQualitySnapshot {
+    /// A three-letter CONNECT-IP hint, only while the sampled attempt still carries traffic.
+    pub fn current_handshake_colo(&self) -> Option<[u8; 3]> {
+        self.connection_id?;
+        let selected = self.selected_handshake.as_ref()?;
+        let source = NetworkQualityTelemetry {
+            inner: selected.source.upgrade()?,
+        };
+        let root = source.state_read();
+        let attempt = root
+            .active_attempt
+            .as_ref()
+            .map(NetworkQualityTelemetry::state_read);
+        let state = attempt.as_deref().unwrap_or(&root);
+        if state.connection_id != Some(selected.connection) {
+            return None;
+        }
+        state.handshake_colo
+    }
 }
 
 /// Bounded delivery history sampled once at the source, never by IPC polling.
@@ -487,6 +525,7 @@ struct QualityState {
     // own state and counters, including while an H2 recovery probe runs.
     active_attempt: Option<NetworkQualityTelemetry>,
     connection_id: Option<ConnectionInstanceId>,
+    handshake_colo: Option<[u8; 3]>,
     transport: Option<Transport>,
     endpoint_family: Option<AddressFamily>,
     h3: Option<TimedH3Sample>,
@@ -642,6 +681,7 @@ impl NetworkQualityTelemetry {
         let mut state = self.state_write();
         state.active_attempt = None;
         state.connection_id = Some(connection_id);
+        state.handshake_colo = None;
         state.transport = Some(transport);
         state.endpoint_family = Some(endpoint_family);
         state.h3 = None;
@@ -663,6 +703,7 @@ impl NetworkQualityTelemetry {
         let mut state = self.state_write();
         state.active_attempt = None;
         state.connection_id = None;
+        state.handshake_colo = None;
         state.transport = None;
         state.endpoint_family = None;
         state.h3 = None;
@@ -710,6 +751,26 @@ impl NetworkQualityTelemetry {
         match state.transport? {
             Transport::Http3 => state.h3.map(|h3| h3.sample.rtt),
             Transport::Http2 => state.h2.smoothed_rtt,
+        }
+    }
+
+    /// Called only on the first successful CONNECT-IP response for this attempt.
+    /// Ignore ambiguous or nonstandard values and retain only the three letters.
+    pub(crate) fn observe_handshake_colo<'a>(&self, mut rays: impl Iterator<Item = &'a [u8]>) {
+        let Some([id @ .., b'-', a, b, c]) = rays.next() else {
+            return;
+        };
+        let colo = [*a, *b, *c];
+        if id.len() != 16
+            || !id.iter().all(u8::is_ascii_hexdigit)
+            || !colo.iter().all(u8::is_ascii_uppercase)
+            || rays.next().is_some()
+        {
+            return;
+        }
+        let mut state = self.state_write();
+        if state.connection_id.is_some() {
+            state.handshake_colo = Some(colo);
         }
     }
 
@@ -1223,6 +1284,14 @@ impl NetworkQualitySampler {
             }
             allocations.add(active.allocation_snapshot());
         }
+        // External frontends translate the pair of sessions to a separate public ID.
+        let selected_handshake = state
+            .handshake_colo
+            .and(state.connection_id)
+            .map(|connection| SelectedHandshake {
+                source: Arc::downgrade(&source.inner),
+                connection,
+            });
         if let Some(external) = &mut self.external_transport {
             let sessions = (local_state.connection_id, state.connection_id);
             if external.sessions != sessions {
@@ -1280,6 +1349,7 @@ impl NetworkQualitySampler {
             direct_gateway: self.telemetry.direct_gateway_snapshot(),
             sampled_at,
             connection_id: state.connection_id,
+            selected_handshake,
             transport: state.transport,
             endpoint_family: state.endpoint_family,
             level: NetworkQualityLevel::LimitedData,
@@ -2440,6 +2510,57 @@ mod tests {
         advance(SAMPLE_INTERVAL * 2).await;
         task.await.unwrap();
         assert!(receiver.changed().await.is_err());
+    }
+
+    #[test]
+    fn handshake_colo_rejects_ambiguous_or_malformed_cf_ray() {
+        let telemetry = NetworkQualityTelemetry::default();
+        telemetry.begin_connection(Transport::Http2, AddressFamily::Ipv4);
+        let valid = b"0123456789abcdef-HKG".as_slice();
+        for invalid in [
+            b"".as_slice(),
+            b"HKG",
+            b"0123456789abcdeg-HKG",
+            b"0123456789abcde-HKG",
+            b"0123456789abcdef-HK",
+            b"0123456789abcdef-HKGX",
+            b"0123456789abcdef-hkg",
+            b"0123456789abcdef-1KG",
+            b"0123456789abcdef-HK\xff",
+            b"0123456789abcdef-HKG, 0123456789abcdef-SIN",
+        ] {
+            telemetry.observe_handshake_colo(std::iter::once(invalid));
+            assert!(telemetry.state_read().handshake_colo.is_none());
+        }
+        telemetry.observe_handshake_colo([valid, valid].into_iter());
+        assert!(telemetry.state_read().handshake_colo.is_none());
+        telemetry.observe_handshake_colo(std::iter::once(valid));
+        assert_eq!(telemetry.state_read().handshake_colo, Some(*b"HKG"));
+    }
+
+    #[test]
+    fn handshake_colo_follows_the_winning_attempt_and_clears_on_reconnect() {
+        let root = NetworkQualityTelemetry::default();
+        let mut sampler = NetworkQualitySampler::new(root.clone());
+        let first = root.new_attempt(Transport::Http3, AddressFamily::Ipv4);
+        first.observe_handshake_colo(std::iter::once(b"0123456789abcdef-HKG".as_slice()));
+        assert!(sampler.sample().current_handshake_colo().is_none());
+        root.activate_attempt(&first);
+        let second = root.new_attempt(Transport::Http2, AddressFamily::Ipv6);
+        second.observe_handshake_colo(std::iter::once(b"0123456789abcdef-SIN".as_slice()));
+        let previous = sampler.sample();
+        assert_eq!(previous.current_handshake_colo(), Some(*b"HKG"));
+        root.activate_attempt(&second);
+        assert!(previous.current_handshake_colo().is_none());
+        let current = sampler.sample();
+        assert_eq!(current.current_handshake_colo(), Some(*b"SIN"));
+        second.begin_connection(Transport::Http2, AddressFamily::Ipv4);
+        assert!(current.current_handshake_colo().is_none());
+        assert!(sampler.sample().current_handshake_colo().is_none());
+        root.activate_attempt(&first);
+        root.end_connection();
+        assert!(previous.current_handshake_colo().is_none());
+        assert!(sampler.sample().current_handshake_colo().is_none());
     }
 
     #[test]

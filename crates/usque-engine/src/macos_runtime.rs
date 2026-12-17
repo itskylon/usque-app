@@ -1005,6 +1005,7 @@ impl ControlService {
                 state.clear_exit_info();
             }
             let active = owner.active();
+            self.traffic_history.sample(active);
             match &mut active.runtime {
                 crate::ActiveRuntime::MacVpn(runtime) => {
                     runtime
@@ -1120,6 +1121,7 @@ impl ControlService {
         *self.session_profile.lock().await = Some(target.clone());
         *self.session_congestion_control.lock().await =
             Some((target.id, target.congestion_control));
+        self.start_traffic_sampling().await;
         self.install_network_quality_source(quality).await;
         self.publish_settings_runtime(Some(target.clone()), Some(generation))
             .await;
@@ -1137,16 +1139,20 @@ impl ControlService {
         self.clear_network_quality_source().await;
         let _mutation = self.mutation_lock.lock().await;
         let mut active = self.data_plane.lock().await;
-        if let Some(active) = active.as_mut()
-            && let crate::ActiveRuntime::MacVpn(runtime) = &mut active.runtime
+        if let Some(plane) = active.as_mut()
+            && matches!(
+                plane.runtime,
+                crate::ActiveRuntime::MacVpn(_) | crate::ActiveRuntime::Vpn(_)
+            )
         {
-            runtime.detach().await;
-            return Ok(());
-        }
-        if let Some(active) = active.as_mut()
-            && let crate::ActiveRuntime::Vpn(runtime) = &mut active.runtime
-        {
-            runtime.detach().await;
+            self.traffic_history.finish(plane);
+            match &mut plane.runtime {
+                crate::ActiveRuntime::MacVpn(runtime) => runtime.detach().await,
+                crate::ActiveRuntime::Vpn(runtime) => runtime.detach().await,
+                _ => unreachable!(),
+            }
+            drop(active);
+            let _ = self.traffic_history.flush().await;
             return Ok(());
         }
         drop(active);

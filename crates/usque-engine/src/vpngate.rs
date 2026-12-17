@@ -208,6 +208,7 @@ impl ControlService {
             .await
             .take()
             .ok_or_else(|| error(DirectoryError::Unavailable))?;
+        self.traffic_history.finish(&active);
         active.runtime.quiesce_final();
         active.profile = profile.clone();
         active.session_generation = self.next_session_generation();
@@ -332,6 +333,7 @@ impl ControlService {
             return Err(error);
         }
         self.state.lock().await.update_ads_revision(ads_revision);
+        self.start_traffic_sampling().await;
         self.install_network_quality_source(quality).await;
         self.spawn_gate_exit_probe(profile.id, generation).await;
         Ok(())

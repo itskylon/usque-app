@@ -21,15 +21,25 @@ use usque_core::vpngate::{
 
 #[cfg(feature = "wireguard")]
 pub(crate) mod proton_https;
+mod site_probe;
+pub use site_probe::SiteMeasurement;
 
 trait HttpsIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> HttpsIo for T {}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HttpsPurpose {
+#[derive(Clone, Copy)]
+enum HttpsPurpose<'a> {
     General,
     Subscription,
+    SiteProbe(&'a site_probe::Observation),
+    SiteLocation,
     #[cfg(feature = "wireguard")]
     WarpRegistration,
+}
+
+impl HttpsPurpose<'_> {
+    fn session_probe(self) -> bool {
+        matches!(self, Self::SiteProbe(_) | Self::SiteLocation)
+    }
 }
 
 #[derive(Clone)]
@@ -172,7 +182,7 @@ impl InternalNetwork {
                     self.probe_ip("https://api-ipv6.ip.sb/ip", true, &cancel)
                 }
             },
-            |ip| self.probe_geo(Some(ip), &cancel),
+            |ip| self.probe_geo(Some(ip), &cancel, HttpsPurpose::General),
         );
         tokio::select! {
             biased;
@@ -195,10 +205,21 @@ impl InternalNetwork {
         &self,
         ip: Option<std::net::IpAddr>,
         cancel: &CancellationToken,
+        purpose: HttpsPurpose<'_>,
     ) -> Option<usque_core::GeoLocation> {
         let ip = ip?;
+        if purpose.session_probe()
+            && !usque_core::endpoint_subscriptions::is_usable_public_endpoint_ip(ip)
+        {
+            return None;
+        }
         let body = self
-            .get_https(&format!("https://api.ip.sb/geoip/{ip}"), 16 * 1024, cancel)
+            .get_https_for(
+                &format!("https://api.ip.sb/geoip/{ip}"),
+                16 * 1024,
+                cancel,
+                purpose,
+            )
             .await
             .ok()?;
         let mut location: usque_core::GeoLocation = serde_json::from_slice(&body).ok()?;
@@ -577,7 +598,7 @@ impl InternalNetwork {
             }
             Err(InternalHttpError::Connect)
         } else {
-            self.connect_host((host, 443), cancel, deadline, None, false)
+            self.connect_host((host, 443), cancel, deadline, None, HttpsPurpose::General)
                 .await
         }
     }
@@ -588,9 +609,16 @@ impl InternalNetwork {
         cancel: &CancellationToken,
         deadline: Instant,
         ipv6: Option<bool>,
-        public_only: bool,
+        purpose: HttpsPurpose<'_>,
     ) -> Result<TcpStream, InternalHttpError> {
         let (host, port) = target;
+        let public_only = matches!(purpose, HttpsPurpose::Subscription) || purpose.session_probe();
+        let connected = |stream, ip| {
+            if let HttpsPurpose::SiteProbe(observation) = purpose {
+                let _ = observation.peer.set(ip);
+            }
+            stream
+        };
         if self.cancellation.is_cancelled() || cancel.is_cancelled() {
             return Err(InternalHttpError::Cancelled);
         }
@@ -607,10 +635,11 @@ impl InternalNetwork {
             {
                 return Err(InternalHttpError::Dns);
             }
-            if self.resolver.is_some() {
+            if self.resolver.is_some() || purpose.session_probe() {
                 return self
                     .connect_address(SocketAddr::new(literal_ip, port), cancel, deadline)
                     .await
+                    .map(|stream| connected(stream, literal_ip))
                     .map_err(|error| match error {
                         DialError::Cancelled => InternalHttpError::Cancelled,
                         DialError::Timeout => InternalHttpError::Timeout,
@@ -619,11 +648,18 @@ impl InternalNetwork {
             }
         }
         if let Some(resolver) = &self.resolver {
+            let resolve = async {
+                if purpose.session_probe() {
+                    resolver.resolve_remote(host).await
+                } else {
+                    resolver.resolve(host).await
+                }
+            };
             let addresses = tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => return Err(InternalHttpError::Cancelled),
                 _ = cancel.cancelled() => return Err(InternalHttpError::Cancelled),
-                result = timeout_at(deadline, resolver.resolve(host)) =>
+                result = timeout_at(deadline, resolve) =>
                     result.map_err(|_| InternalHttpError::Timeout)?.map_err(|_| InternalHttpError::Dns)?,
             };
             let mut any_eligible = false;
@@ -642,7 +678,7 @@ impl InternalNetwork {
                     .connect_address(SocketAddr::new(ip, port), cancel, deadline)
                     .await
                 {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => return Ok(connected(stream, ip)),
                     Err(DialError::Cancelled) => return Err(InternalHttpError::Cancelled),
                     Err(DialError::Timeout) => failure = InternalHttpError::Timeout,
                     Err(_) => {}
@@ -652,6 +688,9 @@ impl InternalNetwork {
                 return Err(InternalHttpError::Dns);
             }
             Err(failure)
+        } else if purpose.session_probe() {
+            // Without the session resolver, a name dial cannot enforce the public-IP gate.
+            Err(InternalHttpError::Dns)
         } else {
             // URL hosts bracket IPv6 literals; the dial target takes the bare address.
             let target = TcpTarget::new(trimmed_host, port).map_err(|_| InternalHttpError::Dns)?;
@@ -676,7 +715,13 @@ impl InternalNetwork {
     ) -> Result<TcpStream, InternalHttpError> {
         if self.resolver.is_none() || ipv6.is_some() {
             return self
-                .connect_host(("vpn-api.proton.me", 443), cancel, deadline, ipv6, false)
+                .connect_host(
+                    ("vpn-api.proton.me", 443),
+                    cancel,
+                    deadline,
+                    ipv6,
+                    HttpsPurpose::General,
+                )
                 .await;
         }
         if !matches!(*self.health.borrow(), RuntimeHealth::Connected { .. }) {
@@ -723,7 +768,17 @@ impl InternalNetwork {
         limit: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, DirectoryError> {
-        self.request_https(
+        self.get_https_for(url, limit, cancel, HttpsPurpose::General)
+            .await
+    }
+    async fn get_https_for(
+        &self,
+        url: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+        purpose: HttpsPurpose<'_>,
+    ) -> Result<Vec<u8>, DirectoryError> {
+        self.request_https_for(
             InternalRequest {
                 url,
                 method: http::Method::GET,
@@ -733,17 +788,10 @@ impl InternalNetwork {
                 ipv6: None,
             },
             cancel,
+            purpose,
         )
         .await
         .map_err(DirectoryError::from)
-    }
-    pub(crate) async fn request_https(
-        &self,
-        options: InternalRequest<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>, InternalHttpError> {
-        self.request_https_for(options, cancel, HttpsPurpose::General)
-            .await
     }
     #[cfg(feature = "wireguard")]
     pub(crate) async fn request_warp_registration(
@@ -758,7 +806,7 @@ impl InternalNetwork {
         &self,
         options: InternalRequest<'_>,
         cancel: &CancellationToken,
-        purpose: HttpsPurpose,
+        purpose: HttpsPurpose<'_>,
     ) -> Result<Vec<u8>, InternalHttpError> {
         let response = self.exchange_https_for(options, cancel, purpose).await?;
         let _ = response.retry_after;
@@ -771,7 +819,7 @@ impl InternalNetwork {
         &self,
         options: InternalRequest<'_>,
         cancel: &CancellationToken,
-        purpose: HttpsPurpose,
+        purpose: HttpsPurpose<'_>,
     ) -> Result<InternalResponse, InternalHttpError> {
         let InternalRequest {
             url,
@@ -793,14 +841,16 @@ impl InternalNetwork {
         let host = uri.host().ok_or(InternalHttpError::Protocol)?.to_owned();
         let port = uri.port_u16().unwrap_or(443);
         #[cfg(feature = "wireguard")]
-        if purpose == HttpsPurpose::WarpRegistration
+        if matches!(purpose, HttpsPurpose::WarpRegistration)
             && (host != crate::warp_wireguard::registration_tls::HOST || port != 443)
         {
             return Err(InternalHttpError::Protocol);
         }
         let connect_budget = match purpose {
             HttpsPurpose::General => CONNECT_TIMEOUT,
-            HttpsPurpose::Subscription => std::time::Duration::from_secs(5),
+            HttpsPurpose::Subscription
+            | HttpsPurpose::SiteProbe(_)
+            | HttpsPurpose::SiteLocation => std::time::Duration::from_secs(5),
             #[cfg(feature = "wireguard")]
             HttpsPurpose::WarpRegistration => std::time::Duration::from_secs(10),
         };
@@ -809,13 +859,7 @@ impl InternalNetwork {
             let establish = async {
                 let stage_started = Instant::now();
                 let stream = self
-                    .connect_host(
-                        (&host, port),
-                        cancel,
-                        connect_deadline,
-                        ipv6,
-                        purpose == HttpsPurpose::Subscription,
-                    )
+                    .connect_host((&host, port), cancel, connect_deadline, ipv6, purpose)
                     .await?;
                 tracing::debug!(
                     probe_stage = "tcp",
@@ -823,7 +867,7 @@ impl InternalNetwork {
                     "Internal HTTPS timing"
                 );
                 #[cfg(feature = "wireguard")]
-                if purpose == HttpsPurpose::WarpRegistration {
+                if matches!(purpose, HttpsPurpose::WarpRegistration) {
                     let stream = crate::warp_wireguard::registration_tls::connect(stream).await?;
                     return Ok::<Box<dyn HttpsIo>, InternalHttpError>(Box::new(stream));
                 }
@@ -856,6 +900,10 @@ impl InternalNetwork {
             let stream = timeout_at(connect_deadline, establish)
                 .await
                 .map_err(|_| InternalHttpError::Timeout)??;
+            let stream = match purpose {
+                HttpsPurpose::SiteProbe(observation) => observation.observe(stream),
+                _ => stream,
+            };
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(stream))
                     .await
@@ -873,7 +921,13 @@ impl InternalNetwork {
                 .header(http::header::ACCEPT_ENCODING, "identity")
                 .header(
                     http::header::CONNECTION,
-                    if matches!(purpose, HttpsPurpose::General | HttpsPurpose::Subscription) {
+                    if matches!(
+                        purpose,
+                        HttpsPurpose::General
+                            | HttpsPurpose::Subscription
+                            | HttpsPurpose::SiteProbe(_)
+                            | HttpsPurpose::SiteLocation
+                    ) {
                         "close"
                     } else {
                         "Keep-Alive"
@@ -896,6 +950,17 @@ impl InternalNetwork {
                 "Internal HTTPS timing"
             );
             let status = response.status().as_u16();
+            if matches!(purpose, HttpsPurpose::SiteProbe(_)) {
+                // HEAD metadata describes a hypothetical GET. Neither follow a redirect
+                // nor apply body limits to Content-Length or Content-Encoding.
+                return Ok(InternalResponse {
+                    status,
+                    retry_after: None,
+                    last_modified: None,
+                    location: None,
+                    body: Default::default(),
+                });
+            }
             let last_modified = response
                 .headers()
                 .get(http::header::LAST_MODIFIED)
