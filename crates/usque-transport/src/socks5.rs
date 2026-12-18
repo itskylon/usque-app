@@ -2329,6 +2329,17 @@ async fn connect_tunnel_remote(
     port: u16,
     deadline: tokio::time::Instant,
 ) -> Result<crate::tcp::TcpStream, ConnectFailure> {
+    let resolution = {
+        let health = context.health.borrow();
+        if health.path().ipv6_available
+            && context.resolver.has_ipv6_source()
+            && !context.telemetry.ipv4_only_exit(health.reconnect_count())
+        {
+            resolution
+        } else {
+            resolution.ipv4_only()
+        }
+    };
     crate::tcp_candidates::connect_candidates(
         context.dialer.clone(),
         resolution,
@@ -2530,6 +2541,66 @@ mod tests {
             auth: None,
         };
         (context, tunnel, server_channel, tasks)
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_path_drops_aaaa_before_starting_dns() {
+        let (mut context, _udp, server, tasks) =
+            test_socks_context(Arc::new(crate::socket::NoopSocketProtector)).await;
+        let mut path = context.health.borrow().path();
+        path.ipv6_available = false;
+        let (_health, updates) = watch::channel(RuntimeHealth::Connected {
+            path,
+            reconnect_count: 0,
+        });
+        context.health = updates;
+        let _origin = server
+            .tcp_listen("10.0.0.2:8080".parse().unwrap())
+            .await
+            .unwrap();
+        let resolution = CandidateResolution::test_queries(
+            async { Ok(vec![IpAddr::from([10, 0, 0, 2])]) },
+            async { panic!("AAAA must not be polled") },
+        );
+        let result = connect_tunnel_remote(
+            &context,
+            resolution,
+            8080,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_ok());
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_exit_rejects_ipv6_literal_only_for_the_probed_epoch() {
+        let (mut context, _udp, _server, tasks) =
+            test_socks_context(Arc::new(crate::socket::NoopSocketProtector)).await;
+        context.geo_policy = Arc::new(GeoDirectPolicy::disabled());
+        let mut exit = usque_core::ExitInfo {
+            ipv4: Some(IpAddr::from([192, 0, 2, 1])),
+            ipv6: None,
+            ipv4_location: None,
+            ipv6_location: None,
+            checked_at: usque_core::UtcTimestamp::now(),
+        };
+        context.telemetry.record_exit_families(0, &exit);
+        let ip = "2001:db8::1".parse().unwrap();
+        let error = connect_remote(&context, &Target::Address(ip), 443)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.reply, REPLY_HOST_UNREACHABLE);
+        assert!(!context.telemetry.ipv4_only_exit(1));
+        exit.ipv6 = Some(ip);
+        context.telemetry.record_exit_families(0, &exit);
+        assert!(!context.telemetry.ipv4_only_exit(0));
+        for task in tasks {
+            task.abort();
+        }
     }
 
     #[tokio::test]

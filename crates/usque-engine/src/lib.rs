@@ -40,9 +40,9 @@ use usque_ipc::v1::{
 };
 use usque_platform::{SecretRecord, SecretVault, VaultError};
 use usque_transport::{
-    EndpointPinRefresher, GeoDirectPolicy, MasqueTlsIdentity, NoopSocketProtector,
-    ProxyPerformanceSnapshot, ProxyRuntime, RuntimeHealth, RuntimePath, TransportError,
-    refresh_endpoint_pin_over_protected_socket,
+    DataPlaneRuntime, EndpointPinRefresher, GeoDirectPolicy, MasqueTlsIdentity,
+    NoopSocketProtector, ProxyPerformanceSnapshot, ProxyRuntime, RuntimeHealth, RuntimePath,
+    TransportError, refresh_endpoint_pin_over_protected_socket,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -2994,6 +2994,7 @@ impl ControlService {
             connection_started + usque_core::endpoint_connection_budget(&profile);
         #[cfg(target_os = "linux")]
         let startup_attempt = linux_runtime::StartupAttempt::default();
+        let mut proxy_telemetry = None;
         let runtime = if let Some(runtime) = test_runtime {
             runtime
         } else if profile.frontends.tunnel {
@@ -3174,7 +3175,13 @@ impl ControlService {
                 unreachable!("unsupported VPN mode was rejected before identity loading")
             }
         } else {
-            match Box::pin(usque_transport::DataPlaneRuntime::start_with_vpngate(
+            let telemetry = usque_transport::ConnectionTelemetry::default();
+            if profile.frontends.socks5
+                && profile.data_plane == usque_core::DataPlaneMode::ConnectIp
+            {
+                proxy_telemetry = Some(telemetry.clone());
+            }
+            match Box::pin(DataPlaneRuntime::start_with_vpngate_and_telemetry(
                 &effective,
                 identity,
                 proxy_network::socket_protector(),
@@ -3187,6 +3194,7 @@ impl ControlService {
                     cancellation: startup_cancel.clone(),
                     deadline: Some(connection_deadline),
                 },
+                telemetry,
             ))
             .await
             {
@@ -3491,7 +3499,7 @@ impl ControlService {
             self.spawn_gate_exit_probe(profile_id, session_generation)
                 .await;
         } else {
-            self.spawn_exit_probe(exit_probe, profile_id, session_generation)
+            self.spawn_exit_probe(exit_probe, profile_id, session_generation, proxy_telemetry)
                 .await;
         }
         self.publish_settings_runtime(Some(profile), Some(session_generation))
@@ -3504,6 +3512,7 @@ impl ControlService {
         probe: Option<IpSbProbe>,
         profile_id: Uuid,
         session_generation: u64,
+        proxy_telemetry: Option<usque_transport::ConnectionTelemetry>,
     ) {
         self.abort_exit_probe().await;
         let Some(probe) = probe else {
@@ -3518,14 +3527,18 @@ impl ControlService {
             .and_then(|active| active.runtime.internal_networks())
             .map(|(network, _)| network);
         *self.exit_probe_task.lock().await = Some(tokio::spawn(async move {
-            if let Some(network) = readiness
+            if let Some(network) = &readiness
                 && network.wait_until_ready().await.is_err()
             {
                 return;
             }
+            let epoch = readiness.map(|network| network.health_snapshot().reconnect_count());
             let Ok(exit) = probe.probe().await else {
                 return;
             };
+            if let (Some(telemetry), Some(epoch)) = (proxy_telemetry, epoch) {
+                telemetry.record_exit_families(epoch, &exit);
+            }
             apply_exit_info(&state, &data_plane, profile_id, session_generation, exit).await;
         }));
     }

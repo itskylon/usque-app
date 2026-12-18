@@ -471,6 +471,33 @@ async fn parent_cancellation_drops_the_pending_query_and_dial() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unspecified_answers_never_reach_the_dialer() {
+    let dialer = Dialer::new([(v4(1), Behavior(Duration::ZERO, Ok(())))]);
+    let mut addresses = vec![IpAddr::from([0; 4]), IpAddr::from([0; 16])];
+    for valid in [false, true] {
+        if valid {
+            addresses.push(v4(1));
+        }
+        let result = connect_candidates(
+            dialer.clone(),
+            CandidateResolution::from_addresses(addresses.clone()),
+            443,
+            deadline(),
+            &CancellationToken::new(),
+        )
+        .await;
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(CandidateDialError::Resolve(_))));
+        }
+    }
+    let calls = dialer.state.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, v4(1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_resolution_keeps_its_error_category_and_opens_no_tcp_socket() {
     let dialer = Dialer::new([]);
     let resolution = CandidateResolution::test_queries(

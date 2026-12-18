@@ -240,6 +240,7 @@ impl ConnectionAttemptTelemetry {
 }
 
 struct TelemetryState {
+    ipv4_only_exit_epoch: Option<u32>,
     capacity: usize,
     attempt_started: Instant,
     events: VecDeque<ConnectionEvent>,
@@ -265,6 +266,7 @@ impl ConnectionTelemetry {
         );
         Self {
             inner: Arc::new(Mutex::new(TelemetryState {
+                ipv4_only_exit_epoch: None,
                 capacity,
                 attempt_started: Instant::now(),
                 events: VecDeque::with_capacity(capacity),
@@ -548,6 +550,16 @@ impl ConnectionTelemetry {
                 Some(queue_kind),
             );
         }
+    }
+
+    /// A completed exit probe is evidence only for the path it tested.
+    pub fn record_exit_families(&self, epoch: u32, exit: &usque_core::ExitInfo) {
+        self.state().ipv4_only_exit_epoch =
+            (exit.ipv4.is_some() && exit.ipv6.is_none()).then_some(epoch);
+    }
+
+    pub(crate) fn ipv4_only_exit(&self, epoch: u32) -> bool {
+        self.state().ipv4_only_exit_epoch == Some(epoch)
     }
 
     pub fn set_reconnect(&self, count: u32, failure: &TransportFailure) {

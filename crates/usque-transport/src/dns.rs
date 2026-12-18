@@ -298,6 +298,11 @@ impl Resolver {
         remote.resolve(name).await
     }
 
+    pub(crate) fn has_ipv6_source(&self) -> bool {
+        // Stream and system dialers do not use a local packet-stack address.
+        self.channel.is_none() || !self.assigned_ipv6.is_unspecified()
+    }
+
     pub(crate) fn resolve_candidates(
         &self,
         name: &str,
@@ -653,6 +658,29 @@ impl CandidateResolution {
             first: None,
             second: None,
         }
+    }
+
+    pub(crate) fn ipv4_only(mut self) -> Self {
+        if let Some(ready) = &mut self.ready {
+            ready.retain(IpAddr::is_ipv4);
+        }
+        for slot in [&mut self.first, &mut self.second] {
+            let Some(query) = slot.take() else { continue };
+            *slot = match query.ipv4 {
+                Some(false) => None,
+                Some(true) => Some(query),
+                // The system resolver returns both families in one batch.
+                None => Some(QuerySlot {
+                    ipv4: Some(true),
+                    future: Box::pin(async move {
+                        let mut addresses = query.future.await?;
+                        addresses.retain(IpAddr::is_ipv4);
+                        Ok(addresses)
+                    }),
+                }),
+            };
+        }
+        self
     }
 
     pub(crate) fn pending_family(&self, ipv4: bool) -> bool {

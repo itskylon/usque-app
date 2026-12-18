@@ -92,7 +92,7 @@ fn family(address: IpAddr) -> usize {
 impl Candidates {
     fn add(&mut self, addresses: Vec<IpAddr>, pending: [bool; 2]) {
         for address in addresses {
-            if self.seen.contains(&address) {
+            if address.is_unspecified() || self.seen.contains(&address) {
                 continue;
             }
             let family = family(address);
