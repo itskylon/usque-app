@@ -19,12 +19,14 @@ struct RouteTrack {
         }
     }
 
+    let unlocated: [RouteNode]
     let projection: RouteProjection
     let pins: [(node: RouteNode, point: CGPoint)]
     let legs: [Leg]
     let duration: TimeInterval
 
     init(nodes: [RouteNode], bounds: CGRect) {
+        unlocated = nodes.filter { $0.point == nil && $0.role != .local }
         let located = nodes.enumerated().compactMap { index, node in
             node.point.map { (index: index, point: $0) }
         }

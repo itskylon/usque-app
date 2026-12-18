@@ -114,10 +114,14 @@ struct RouteMap: View, Equatable {
 
     // Ignore timestamps, addresses and HTTP status updates while the map is unchanged.
     static func == (lhs: RouteMap, rhs: RouteMap) -> Bool {
-        lhs.dark == rhs.dark && lhs.inset == rhs.inset && lhs.animate == rhs.animate &&
+        func sameLabel(_ a: RouteNode, _ b: RouteNode) -> Bool {
+            a.role == b.role && a.point == b.point && a.mapLabel == b.mapLabel && a.mapCaption == b.mapCaption
+        }
+        return lhs.dark == rhs.dark && lhs.inset == rhs.inset && lhs.animate == rhs.animate &&
         lhs.track.projection.bounds == rhs.track.projection.bounds && lhs.track.legs == rhs.track.legs &&
+        lhs.track.unlocated.elementsEqual(rhs.track.unlocated, by: sameLabel) &&
         lhs.track.pins.elementsEqual(rhs.track.pins) {
-            $0.node.role == $1.node.role && $0.node.point == $1.node.point && $0.node.mapLabel == $1.node.mapLabel
+            sameLabel($0.node, $1.node)
         }
     }
 
@@ -156,22 +160,31 @@ struct RouteMap: View, Equatable {
         let pins = track.pins
         var reserved = pins.map { CGRect(x: $0.point.x - 13, y: $0.point.y - 13, width: 26, height: 26) }
         reserved.append(CGRect(x: size.width - 99, y: 0, width: 99, height: 54))
+        if track.legs.contains(where: \.dashed) {
+            let legend = context.resolve(Text(L("虚线表示路径未知")).font(.system(size: 11)))
+            let width = legend.measure(in: size).width + 75
+            reserved.append(CGRect(x: size.width - width, y: size.height - 42, width: width, height: 42))
+        }
         // Don't place city names over a curve or the travelling light.
         for leg in track.legs {
-            for t in stride(from: 0.0, to: 1.0, by: 12 / leg.length) {
+            for t in stride(from: 0.0, to: 1.0, by: 4 / leg.length) {
                 let point = leg.point(t)
                 reserved.append(CGRect(x: point.x - 5, y: point.y - 5, width: 10, height: 10))
             }
         }
-        let labels = CGRect(x: inset + 4, y: 10, width: size.width - inset - 16, height: size.height - 51)
-        for i in pins.indices {
-            let (node, point) = pins[i]
-            // Keep distinct roles in the strip even when their city markers coincide.
-            guard !pins[..<i].contains(where: { hypot($0.point.x - point.x, $0.point.y - point.y) < 12 }) else { continue }
-            drawPin(&context, point, node.role.color(dark: dark))
-            if let frame = placeLabel(&context, node.mapLabel, point, labels, reserved) {
-                reserved.append(frame.insetBy(dx: -3, dy: -3))
-            }
+        let area = CGRect(x: inset + 6, y: 8, width: size.width - inset - 16, height: size.height - 16)
+        var placed: [(point: CGPoint, frame: CGRect)] = []
+        for (node, point) in pins {
+            let shared = placed.first { hypot($0.point.x - point.x, $0.point.y - point.y) < 12 }
+            if shared == nil { drawPin(&context, point, node.role.color(dark: dark)) }
+            let frame = placeLabel(&context, node, point, area, reserved, preferLeft: (shared?.frame.midX ?? 0) > point.x)
+            placed.append((point, frame))
+            reserved.append(frame.insetBy(dx: -5, dy: -5))
+        }
+        // Keep unknown stops visible without drawing a fictitious geographic point.
+        for node in track.unlocated {
+            let frame = placeLabel(&context, node, nil, area, reserved)
+            reserved.append(frame.insetBy(dx: -5, dy: -5))
         }
     }
 
@@ -254,23 +267,60 @@ struct RouteMap: View, Equatable {
         context.fill(dot(3.8), with: .color(.white))
     }
 
-    private func placeLabel(_ context: inout GraphicsContext, _ name: String, _ point: CGPoint,
-                            _ bounds: CGRect, _ reserved: [CGRect]) -> CGRect? {
-        var label = context.resolve(Text(verbatim: name).font(.system(size: 13, weight: .semibold)))
-        label.shading = .color(dark ? .white : Color(red: 0.06, green: 0.14, blue: 0.28))
-        let size = label.measure(in: CGSize(width: 139, height: 18))
-        let w = ceil(size.width) + 20, h: CGFloat = 29
-        let x = point.x, y = point.y
-        let positions = [(x + 18, y - h / 2), (x - w - 18, y - h / 2), (x - w / 2, y - h - 16), (x - w / 2, y + 16)]
-        for (left, top) in positions {
-            let box = CGRect(x: left, y: top, width: w, height: h)
-            guard bounds.contains(box), !reserved.contains(where: { $0.intersects(box) }) else { continue }
-            let background = Path(roundedRect: box, cornerRadius: 8)
-            context.fill(background, with: .color((dark ? ocean : Color.white).opacity(0.96)))
-            context.stroke(background, with: .color(coast.opacity(0.38)), lineWidth: 0.8)
-            context.draw(label, in: box.insetBy(dx: 9, dy: (h - size.height) / 2))
-            return box
+    private func placeLabel(_ context: inout GraphicsContext, _ node: RouteNode, _ point: CGPoint?,
+                            _ bounds: CGRect, _ reserved: [CGRect], preferLeft: Bool = false) -> CGRect {
+        let ink = dark ? Color.white : Color(red: 0.06, green: 0.14, blue: 0.28)
+        var label = context.resolve(Text(verbatim: node.mapLabel).font(.system(size: 13, weight: .semibold)))
+        var detail = context.resolve(Text(verbatim: node.mapCaption).font(.system(size: 11, weight: .medium)))
+        label.shading = .color(ink)
+        detail.shading = .color(ink.opacity(0.76))
+        let limit = CGSize(width: min(220, bounds.width / 2 - 28), height: 18)
+        let width = ceil(max(label.measure(in: limit).width, detail.measure(in: limit).width)) + 20
+        let box = labelFrame(point, width: width, in: bounds, avoiding: reserved, preferLeft: preferLeft)
+        let background = Path(roundedRect: box, cornerRadius: 8)
+        context.fill(background, with: .color((dark ? ocean : Color.white).opacity(0.96)))
+        context.stroke(background, with: .color(coast.opacity(0.38)), lineWidth: 0.8)
+        context.draw(label, in: CGRect(x: box.minX + 10, y: box.minY + 5, width: width - 20, height: 17))
+        context.draw(detail, in: CGRect(x: box.minX + 10, y: box.minY + 22, width: width - 20, height: 15))
+        return box
+    }
+
+    private func labelFrame(_ point: CGPoint?, width: CGFloat, in bounds: CGRect,
+                            avoiding reserved: [CGRect], preferLeft: Bool) -> CGRect {
+        let height: CGFloat = 43
+        func available(_ x: CGFloat, _ y: CGFloat) -> CGRect? {
+            let box = CGRect(x: x, y: y, width: width, height: height)
+            return bounds.contains(box) && !reserved.contains(where: { $0.intersects(box) }) ? box : nil
         }
-        return nil
+        if let point {
+            let right = point.x + 18, left = point.x - width - 18
+            let sides = preferLeft ? [left, right] : [right, left]
+            for x in sides {
+                if let box = available(x, point.y - height / 2) { return box }
+            }
+            for y in [point.y - height - 16, point.y + 16] {
+                if let box = available(point.x - width / 2, y) { return box }
+            }
+            for shift: CGFloat in [-14, 14, -28, 28, -44, 44, -60, 60] {
+                for x in sides {
+                    if let box = available(x, point.y - height / 2 + shift) { return box }
+                }
+            }
+        }
+        // If all nearby slots are blocked, search the rest of the map. Unlocated
+        // stops start at the top left, away from the geographic markers.
+        let anchor = point ?? CGPoint(x: bounds.minX + width / 2 + 8, y: 37)
+        var best: CGRect?
+        var distance = CGFloat.infinity
+        for y in stride(from: bounds.minY, through: bounds.maxY - height, by: 8) {
+            for x in stride(from: bounds.minX, through: bounds.maxX - width, by: 8) {
+                let d = hypot(x + width / 2 - anchor.x, y + height / 2 - anchor.y)
+                if d < distance, let box = available(x, y) {
+                    best = box
+                    distance = d
+                }
+            }
+        }
+        return best ?? CGRect(origin: bounds.origin, size: CGSize(width: width, height: height))
     }
 }

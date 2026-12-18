@@ -91,8 +91,10 @@ private struct RouteNodeDetails: View {
             Text(verbatim: node.name).font(.title2.weight(.semibold)).textSelection(.enabled)
             switch node.role {
             case .ingress:
-                if !node.code.isEmpty { LabeledContent(L("握手机房"), value: node.code) }
-                Text(L("接入地根据本次 WARP 握手返回的机房代码估算。")).foregroundStyle(.secondary)
+                if !node.code.isEmpty {
+                    LabeledContent(node.fromTrace ? L("Trace 机房") : L("握手机房"), value: node.code)
+                }
+                Text(node.ingressExplanation).foregroundStyle(.secondary)
             case .exit:
                 Text(L("会话出口按 IP 估算。")).foregroundStyle(.secondary)
             case .site:
@@ -148,7 +150,9 @@ struct RouteExplanation: View {
             }
             Text(L("地图示意逻辑连接顺序，虚线表示不可见的路径。会话出口来自独立探测，可能与网站实际出口不同。"))
             Text(L("光点仅表示连接方向，移动速度不代表实际网速。"))
-            Text(L("接入地根据本次 WARP 握手返回的机房代码估算。"))
+            if let ingress = nodes.first(where: { $0.role == .ingress }) {
+                Text(ingress.ingressExplanation)
+            }
             Text(L("通过当前 Usque 连接发送 HTTPS HEAD 请求，不跟随重定向。"))
             Divider()
             RouteLocationToggle(locate: $locate)

@@ -311,6 +311,10 @@
 "选择城市" = "Choose city";
 "搜索城市" = "Search cities";
 "仅保存在本机，用作路径起点。" = "Saved only on this Mac as the starting point of the path.";
+"起点" = "Origin";
+"出口" = "Exit";
+"WARP 接入（%@）" = "WARP ingress (%@)";
+"WARP 接入 · 位置未知" = "WARP ingress · Unlocated";
 "WARP 接入" = "WARP entry";
 "接入地未知" = "Unknown location";
 "会话出口" = "Session exit";
@@ -350,6 +354,9 @@
 "已复制" = "Copied";
 "最后更新" = "Last updated";
 "首字节耗时" = "Time to first byte";
+"Trace 机房" = "Trace data center";
+"本次连接未获得可用的机房代码。" = "No data center code is available for this connection.";
+"根据当前隧道的 Cloudflare trace 机房代码估算，可能与实际握手接入地不同。" = "Estimated from the Cloudflare trace data center code through this tunnel. The actual WARP handshake location may differ.";
 "握手机房" = "Handshake location";
 "复制 IP" = "Copy IP";
 "通过当前 Usque 连接发送 HTTPS HEAD 请求，不跟随重定向。" = "Sends an HTTPS HEAD request over the current Usque connection without following redirects.";

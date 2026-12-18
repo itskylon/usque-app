@@ -39,13 +39,26 @@ private struct ConnectionPathCard: View {
 
     private var dark: Bool { scheme == .dark }
     private var isTesting: Bool { pending != nil }
+    private var tracePorts: TunnelPorts? {
+        guard scope.canProbe, RouteNode.handshake(store.session) == nil else { return nil }
+        let ports = TunnelPorts(store.session)
+        return ports.socks != nil || ports.http != nil ? ports : nil
+    }
+
+    private var currentTrace: RouteTrace? {
+        guard let trace = store.routeTrace, trace.scope == scope, trace.ports == tracePorts,
+              trace.expires > Date() else { return nil }
+        return trace
+    }
+
     private var nodes: [RouteNode] {
         #if UI_CHECK
         if let preview = store.routePreview {
             return RouteNode.nodes(session: store.session, origin: preview.origin, site: preview.site, observation: preview.result)
         }
         #endif
-        return RouteNode.nodes(session: store.session, origin: origin.state, site: site, observation: observation)
+        return RouteNode.nodes(session: store.session, origin: origin.state, site: site, observation: observation,
+                               trace: currentTrace)
     }
 
     var body: some View {
@@ -82,6 +95,20 @@ private struct ConnectionPathCard: View {
                 select(initial)
             }
             #endif
+        }
+        .task(id: monitor.visible ? tracePorts : nil) {
+            guard monitor.visible, let ports = tracePorts else { return }
+            while !Task.isCancelled {
+                if let cached = currentTrace {
+                    do { try await Task.sleep(for: .seconds(max(0, cached.expires.timeIntervalSinceNow))) }
+                    catch { return }
+                }
+                guard !Task.isCancelled, monitor.visible, ports == tracePorts else { return }
+                let code = await WebsiteProbe.traceColo(ports)
+                guard !Task.isCancelled, ports == tracePorts,
+                      RouteScope(store.session, account: store.accountID, engine: store.engine) == scope else { return }
+                store.routeTrace = RouteTrace(scope: scope, ports: ports, code: code)
+            }
         }
         .task(id: pending) {
             guard let token = pending, let site, let client = store.engine else { return }

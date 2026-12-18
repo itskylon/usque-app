@@ -154,6 +154,16 @@ struct SiteObservation {
     }
 }
 
+// Keep only the latest session's estimate in memory. A failed lookup also
+// gets a short cooldown so polling status never drives network requests.
+struct RouteTrace {
+    let scope: RouteScope
+    let ports: TunnelPorts
+    let code: String?
+    let date = Date()
+    var expires: Date { date.addingTimeInterval(code == nil ? 60 : 600) }
+}
+
 struct RouteNode: Identifiable, Equatable {
     enum Role: Int { case local, ingress, relay, exit, site }
     let role: Role
@@ -165,7 +175,26 @@ struct RouteNode: Identifiable, Equatable {
     var code = ""
     var date: Date?
     var id: Role { role }
-    var mapLabel: String { label ?? name }
+    var host = ""
+    var fromTrace = false
+    var mapLabel: String {
+        if role == .site && label == nil { return L("位置未知") }
+        return label ?? name
+    }
+
+    var mapCaption: String {
+        switch role {
+        case .local: return L("起点")
+        case .ingress:
+            if code.isEmpty { return L("WARP 接入") }
+            if point == nil { return L("WARP 接入 · 位置未知") }
+            return String(format: L("WARP 接入（%@）"), code)
+        case .relay: return L("链式代理")
+        case .exit: return L("出口")
+        case .site: return host
+        }
+    }
+
     var dashed: Bool { role == .relay || role == .exit || (role == .ingress && point == nil) }
     var symbol: String {
         switch role {
@@ -177,19 +206,35 @@ struct RouteNode: Identifiable, Equatable {
         }
     }
 
-    static func nodes(session: Session, origin: RouteOrigin, site: TestSite?, observation: SiteObservation?) -> [RouteNode] {
+    var ingressExplanation: String {
+        if code.isEmpty { return L("本次连接未获得可用的机房代码。") }
+        if fromTrace { return L("根据当前隧道的 Cloudflare trace 机房代码估算，可能与实际握手接入地不同。") }
+        return L("接入地根据本次 WARP 握手返回的机房代码估算。")
+    }
+
+    static func validColo(_ code: String) -> String? {
+        code.utf8.count == 3 && code.utf8.allSatisfy { (65...90).contains($0) } ? code : nil
+    }
+
+    static func handshake(_ session: Session) -> String? {
+        guard session.connected, let quality = session.raw.message(17), !quality.string(2).isEmpty else { return nil }
+        return validColo(quality.string(12))
+    }
+
+    static func nodes(session: Session, origin: RouteOrigin, site: TestSite?, observation: SiteObservation?,
+                      trace: RouteTrace? = nil) -> [RouteNode] {
         let atlas = RouteAtlas.shared
         var result = [origin.node]
         guard session.connected else { return result }
-        let quality = session.raw.message(17)
-        let code = quality?.string(12) ?? ""
-        let validCode = code.utf8.count == 3 && code.utf8.allSatisfy { (65...90).contains($0) }
-            && quality?.string(2).isEmpty == false
-        let pop = validCode ? atlas.city(atlas.airports[code]) : nil
+        let hint = handshake(session)
+        let code = hint ?? trace?.code ?? ""
+        let fromTrace = hint == nil && !code.isEmpty
+        let pop = atlas.city(atlas.airports[code])
         result.append(RouteNode(role: .ingress, title: L("WARP 接入"),
-                                name: pop?.label ?? (validCode ? code : L("接入地未知")),
-                                label: pop?.name, point: pop?.point, code: validCode ? code : "",
-                                date: date(quality?.int(1))))
+                                name: pop?.label ?? (code.isEmpty ? L("接入地未知") : code),
+                                label: pop?.name, point: pop?.point, code: code,
+                                date: fromTrace ? trace?.date : date(session.raw.message(17)?.int(1)),
+                                fromTrace: fromTrace))
         if let relay = ActiveChain.read(session) {
             result.append(RouteNode(role: .relay, title: L("链式代理"), name: relay.title,
                                     address: relay.active_endpoint ?? relay.current_server?.ip ?? ""))
@@ -200,8 +245,10 @@ struct RouteNode: Identifiable, Equatable {
         result.append(ipNode(.exit, address: session.exit.string(v6 ? 2 : 1), geo: session.exit.message(v6 ? 4 : 3),
                              fallback: L("位置未知"), date: date(session.exit.int(5))))
         if let site {
-            result.append(ipNode(.site, address: peer, geo: observation?.response.message(6),
-                                 fallback: site.url.host ?? site.title, date: observation?.date))
+            var target = ipNode(.site, address: peer, geo: observation?.response.message(6),
+                                fallback: site.url.host ?? site.title, date: observation?.date)
+            target.host = site.url.host ?? L("目标网站")
+            result.append(target)
         }
         return result
     }

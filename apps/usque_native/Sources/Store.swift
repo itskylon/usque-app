@@ -104,6 +104,7 @@ enum Setting: String {
     @Published var diagnostic = Wire()
     @Published var section = SectionID.home
     var requestedSite: TestSite?
+    @Published var routeTrace: RouteTrace?
     #if UI_CHECK
     var routePreview: (origin: RouteOrigin, site: TestSite?, result: SiteObservation?, period: TrafficPeriod)?
     #endif
