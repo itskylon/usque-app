@@ -53,6 +53,16 @@ save or interrupted sign-in preserves the previous settings.
 
 ## Account and registration rules
 
+On macOS, a new Zero Trust registration sends the installed macOS version,
+the Mac platform and the Usque client version. It leaves the hardware serial
+empty. The device POST and the first MASQUE key PATCH use the same client
+headers. Server recognition is experimental. Reconnecting an existing account
+does not register it again. To compare registrations, use **Add Zero Trust
+account** in the native app and sign in with the original team name. If that
+name is already in use, the new local display name gets a **(macOS)** suffix.
+Check the device type reported by Cloudflare after connecting. The local name
+alone cannot confirm the registered platform.
+
 Internally, a `Profile` combines an account's identity with a copy of shared
 network settings. Usque exchanges the one-time assertion for a device ID/token
 and P-256 MASQUE registration, validates the returned endpoints, and saves the

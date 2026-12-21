@@ -13,6 +13,18 @@ enum EnrollmentAuthorization {
         return value
     }
 
+    /// Only the local display name changes. Access must receive the exact team.
+    static func accountName(team: String, existing: [String]) -> String {
+        let names = Set(existing.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        guard names.contains(team.lowercased()) else { return team }
+        for index in 1...(names.count + 1) {
+            let suffix = index == 1 ? " (macOS)" : " (macOS \(index))"
+            let candidate = String(team.prefix(64 - suffix.count)) + suffix
+            if !names.contains(candidate.lowercased()) { return candidate }
+        }
+        return team
+    }
+
     static func accepts(_ callback: URL, for team: String) -> Bool {
         let raw = callback.absoluteString
         guard raw.utf8.count <= 65_536,
@@ -172,7 +184,8 @@ struct EnrollmentSheet: View {
         if profileID.isEmpty {
             guard let network = catalog.message(4) else { throw EngineError.invalidResponse }
             let id = UUID().uuidString.lowercased()
-            let profile = network.setting(1, id).setting(2, team)
+            let name = EnrollmentAuthorization.accountName(team: team, existing: catalog.messages(1).map { $0.string(2) })
+            let profile = network.setting(1, id).setting(2, name)
             let response = try await engine.call(26, Wire().setting(1, profile).setting(2, identity))
             guard response.message(12)?.messages(1).contains(where: { $0.string(1) == id }) == true else {
                 throw EngineError.invalidResponse

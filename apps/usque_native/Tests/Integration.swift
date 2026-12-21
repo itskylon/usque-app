@@ -44,6 +44,13 @@ import Foundation
             else { throw EngineError.invalidResponse }
         }
         print("PASS synthetic Zero Trust callback checks")
+        let name = EnrollmentAuthorization.accountName(team:existing:)
+        precondition(name("knwork", ["Default"]) == "knwork")
+        precondition(name("knwork", ["KnWork"]) == "knwork (macOS)")
+        precondition(name("knwork", ["knwork", "knwork (macOS)"]) == "knwork (macOS 2)")
+        let longTeam = String(repeating: "a", count: 63)
+        precondition(name(longTeam, [longTeam]).count == 64)
+        print("PASS separate local names for repeated Zero Trust enrollment")
         let path = URL(fileURLWithPath: "/private/tmp/usque-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let socket = path.appendingPathComponent("ctl.sock").path

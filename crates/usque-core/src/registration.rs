@@ -19,7 +19,28 @@ use crate::identity::{
 const API_ROOT: &str = "https://api.cloudflareclient.com/";
 const FALLBACK_API_ROOT: &str = "https://api.devices.cloudflare.com/";
 const API_VERSION: &str = "v0a4471";
-const CF_CLIENT_VERSION: &str = "a-6.35-4471";
+
+#[derive(Clone, Copy)]
+struct RegistrationHeaders {
+    user_agent: &'static str,
+    client_version: &'static str,
+}
+
+const LEGACY_HEADERS: RegistrationHeaders = RegistrationHeaders {
+    user_agent: "WARP for Android",
+    client_version: "a-6.35-4471",
+};
+
+// Only the new device POST and its immediate MASQUE PATCH share this profile.
+// Keep the wire API revision independent of the version of Usque itself.
+#[cfg(target_os = "macos")]
+const ZERO_TRUST_HEADERS: RegistrationHeaders = RegistrationHeaders {
+    user_agent: concat!("Usque/", env!("CARGO_PKG_VERSION"), " (macOS)"),
+    client_version: concat!("m-", env!("CARGO_PKG_VERSION"), "-1"),
+};
+#[cfg(not(target_os = "macos"))]
+const ZERO_TRUST_HEADERS: RegistrationHeaders = LEGACY_HEADERS;
+
 const MAX_API_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_ZERO_TRUST_CALLBACK_BYTES: usize = 64 * 1024;
 pub const ZERO_TRUST_SNI: &str = "zt-masque.cloudflareclient.com";
@@ -212,11 +233,11 @@ pub struct PreparedEndpointPinRefresh {
 
 impl PreparedEndpointPinRefresh {
     pub const fn user_agent(&self) -> &'static str {
-        "WARP for Android"
+        LEGACY_HEADERS.user_agent
     }
 
     pub const fn client_version(&self) -> &'static str {
-        CF_CLIENT_VERSION
+        LEGACY_HEADERS.client_version
     }
 
     pub fn path_and_query(&self) -> &str {
@@ -338,7 +359,7 @@ impl ConsumerRegistrationClient {
                 Method::POST,
                 registration_url,
                 RequestAuthentication::None,
-                ApiErrorContext::Consumer,
+                ApiRequestContext::Consumer,
                 &request,
             )
             .await?;
@@ -353,7 +374,7 @@ impl ConsumerRegistrationClient {
                 &registered.token,
                 &key_pair.public_spki_der()?,
                 options.device_name.as_deref(),
-                ApiErrorContext::Consumer,
+                ApiRequestContext::Consumer,
             )
             .await?;
         identity_from_enrollment(
@@ -376,13 +397,13 @@ impl ConsumerRegistrationClient {
     ) -> Result<ZeroTrustRegistrationResult, RegistrationError> {
         validate_options(options)?;
         let callback = parse_zero_trust_callback(team, callback_uri)?;
-        let request = RegistrationRequest::new(options);
+        let request = RegistrationRequest::zero_trust(options).await?;
         let registered: AccountData = self
             .send_json(
                 Method::POST,
                 self.registration_url(None)?,
                 RequestAuthentication::AccessAssertion(callback.assertion()),
-                ApiErrorContext::ZeroTrustLogin,
+                ApiRequestContext::ZeroTrustLogin,
                 &request,
             )
             .await
@@ -400,7 +421,7 @@ impl ConsumerRegistrationClient {
                 &device_token,
                 &key_pair.public_spki_der()?,
                 options.device_name.as_deref(),
-                ApiErrorContext::ZeroTrustEnrollment,
+                ApiRequestContext::ZeroTrustEnrollment,
             )
             .await
             .map_err(zero_trust_contract_error)?;
@@ -434,7 +455,7 @@ impl ConsumerRegistrationClient {
                 identity.access_token(),
                 &identity.key_pair.public_spki_der()?,
                 options.device_name.as_deref(),
-                ApiErrorContext::Consumer,
+                ApiRequestContext::Consumer,
             )
             .await?;
         identity_from_enrollment(
@@ -539,9 +560,9 @@ impl ConsumerRegistrationClient {
                 &identity.key_pair.public_spki_der()?,
                 device_name,
                 if matches!(identity.provider(), IdentityProvider::ZeroTrust { .. }) {
-                    ApiErrorContext::ZeroTrustEnrollment
+                    ApiRequestContext::ZeroTrustPinRefresh
                 } else {
-                    ApiErrorContext::Consumer
+                    ApiRequestContext::Consumer
                 },
             )
             .await?;
@@ -554,7 +575,7 @@ impl ConsumerRegistrationClient {
         access_token: &str,
         public_spki_der: &[u8],
         device_name: Option<&str>,
-        error_context: ApiErrorContext,
+        context: ApiRequestContext,
     ) -> Result<AccountData, RegistrationError> {
         validate_device_id(device_id)?;
         if access_token.trim().is_empty() {
@@ -570,7 +591,7 @@ impl ConsumerRegistrationClient {
             Method::PATCH,
             self.registration_url(Some(device_id))?,
             RequestAuthentication::Bearer(access_token),
-            error_context,
+            context,
             &body,
         )
         .await
@@ -581,18 +602,19 @@ impl ConsumerRegistrationClient {
         method: Method,
         url: Url,
         authentication: RequestAuthentication<'_>,
-        error_context: ApiErrorContext,
+        context: ApiRequestContext,
         body: &Request,
     ) -> Result<Response, RegistrationError>
     where
         Request: Serialize + ?Sized,
         Response: DeserializeOwned,
     {
+        let headers = context.headers();
         let mut request = self
             .http
             .request(method, url)
-            .header("User-Agent", "WARP for Android")
-            .header("CF-Client-Version", CF_CLIENT_VERSION)
+            .header("User-Agent", headers.user_agent)
+            .header("CF-Client-Version", headers.client_version)
             .header("Content-Type", "application/json; charset=UTF-8")
             .header("Connection", "Keep-Alive")
             .json(body);
@@ -609,18 +631,16 @@ impl ConsumerRegistrationClient {
         let response = self
             .send(request)
             .await
-            .map_err(|error| request_error_for_context(error_context, error))?;
+            .map_err(|error| request_error_for_context(context, error))?;
         let (status, bytes) = bounded_response(response)
             .await
-            .map_err(|error| response_error_for_context(error_context, error))?;
+            .map_err(|error| response_error_for_context(context, error))?;
         if status != StatusCode::OK {
-            return Err(api_error_for_context(error_context, status, &bytes));
+            return Err(api_error_for_context(context, status, &bytes));
         }
-        serde_json::from_slice(&bytes).map_err(|_| match error_context {
-            ApiErrorContext::Consumer => RegistrationError::InvalidApiResponse,
-            ApiErrorContext::ZeroTrustLogin | ApiErrorContext::ZeroTrustEnrollment => {
-                RegistrationError::ZeroTrustContractChanged
-            }
+        serde_json::from_slice(&bytes).map_err(|_| match context.zero_trust_stage() {
+            None => RegistrationError::InvalidApiResponse,
+            Some(_) => RegistrationError::ZeroTrustContractChanged,
         })
     }
 
@@ -636,8 +656,8 @@ impl ConsumerRegistrationClient {
         let request = self
             .http
             .request(method, url)
-            .header("User-Agent", "WARP for Android")
-            .header("CF-Client-Version", CF_CLIENT_VERSION)
+            .header("User-Agent", LEGACY_HEADERS.user_agent)
+            .header("CF-Client-Version", LEGACY_HEADERS.client_version)
             .header("Connection", "Keep-Alive")
             .bearer_auth(bearer_token);
         let response = self.send(request).await?;
@@ -661,8 +681,8 @@ impl ConsumerRegistrationClient {
         let mut request = self
             .http
             .request(method, url)
-            .header("User-Agent", "WARP for Android")
-            .header("CF-Client-Version", CF_CLIENT_VERSION)
+            .header("User-Agent", LEGACY_HEADERS.user_agent)
+            .header("CF-Client-Version", LEGACY_HEADERS.client_version)
             .header("Connection", "Keep-Alive")
             .bearer_auth(bearer_token);
         if let Some(body) = body {
@@ -757,8 +777,10 @@ struct RegistrationRequest<'a> {
     fcm_token: &'static str,
     tos: String,
     model: &'a str,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    device_type: Option<&'static str>,
     serial_number: String,
-    os_version: &'static str,
+    os_version: String,
     key_type: &'static str,
     tunnel_type: &'static str,
     locale: &'a str,
@@ -774,12 +796,45 @@ impl<'a> RegistrationRequest<'a> {
             fcm_token: "",
             tos: UtcTimestamp::now().to_rfc3339_millis(),
             model: options.model.trim(),
+            device_type: None,
             serial_number: hex_lower(&serial),
-            os_version: "",
+            os_version: String::new(),
             key_type: "curve25519",
             tunnel_type: "wireguard",
             locale: options.locale.trim(),
         }
+    }
+
+    async fn zero_trust(options: &'a RegistrationOptions) -> Result<Self, RegistrationError> {
+        #[cfg(target_os = "macos")]
+        {
+            let os_version = tokio::task::spawn_blocking(|| {
+                let output = std::process::Command::new("/usr/bin/sw_vers")
+                    .arg("-productVersion")
+                    .output()
+                    .ok()?;
+                let version = std::str::from_utf8(&output.stdout).ok()?.trim();
+                (output.status.success()
+                    && version.len() <= 32
+                    && version.contains('.')
+                    && version.split('.').all(|part| part.parse::<u32>().is_ok()))
+                .then(|| version.to_owned())
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or(RegistrationError::InvalidRegistrationOptions)?;
+            Ok(Self {
+                device_type: Some("mac"),
+                model: "Mac",
+                os_version,
+                // Do not collect the Mac's hardware serial or claim a generated one.
+                serial_number: String::new(),
+                ..Self::new(options)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(Self::new(options))
     }
 }
 
@@ -1144,18 +1199,28 @@ fn identity_from_enrollment(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ApiErrorContext {
+enum ApiRequestContext {
     Consumer,
     ZeroTrustLogin,
     ZeroTrustEnrollment,
+    ZeroTrustPinRefresh,
 }
 
-impl ApiErrorContext {
+impl ApiRequestContext {
+    const fn headers(self) -> RegistrationHeaders {
+        match self {
+            Self::ZeroTrustLogin | Self::ZeroTrustEnrollment => ZERO_TRUST_HEADERS,
+            Self::Consumer | Self::ZeroTrustPinRefresh => LEGACY_HEADERS,
+        }
+    }
+
     const fn zero_trust_stage(self) -> Option<ZeroTrustRegistrationStage> {
         match self {
             Self::Consumer => None,
             Self::ZeroTrustLogin => Some(ZeroTrustRegistrationStage::DeviceRegistration),
-            Self::ZeroTrustEnrollment => Some(ZeroTrustRegistrationStage::MasqueEnrollment),
+            Self::ZeroTrustEnrollment | Self::ZeroTrustPinRefresh => {
+                Some(ZeroTrustRegistrationStage::MasqueEnrollment)
+            }
         }
     }
 }
@@ -1176,7 +1241,10 @@ fn zero_trust_contract_error(error: RegistrationError) -> RegistrationError {
     }
 }
 
-fn request_error_for_context(context: ApiErrorContext, error: reqwest::Error) -> RegistrationError {
+fn request_error_for_context(
+    context: ApiRequestContext,
+    error: reqwest::Error,
+) -> RegistrationError {
     match context.zero_trust_stage() {
         Some(stage) => RegistrationError::ZeroTrustNetwork { stage },
         None => RegistrationError::Http(error),
@@ -1184,7 +1252,7 @@ fn request_error_for_context(context: ApiErrorContext, error: reqwest::Error) ->
 }
 
 fn response_error_for_context(
-    context: ApiErrorContext,
+    context: ApiRequestContext,
     error: RegistrationError,
 ) -> RegistrationError {
     match (context.zero_trust_stage(), error) {
@@ -1194,30 +1262,15 @@ fn response_error_for_context(
 }
 
 fn api_error_for_context(
-    context: ApiErrorContext,
+    context: ApiRequestContext,
     status: StatusCode,
     bytes: &[u8],
 ) -> RegistrationError {
-    match context {
-        ApiErrorContext::Consumer => api_error(status, bytes),
-        ApiErrorContext::ZeroTrustLogin | ApiErrorContext::ZeroTrustEnrollment
-            if status == StatusCode::UNAUTHORIZED =>
-        {
-            RegistrationError::ZeroTrustLoginExpired
-        }
-        ApiErrorContext::ZeroTrustLogin | ApiErrorContext::ZeroTrustEnrollment
-            if status == StatusCode::FORBIDDEN =>
-        {
-            RegistrationError::ZeroTrustLoginDenied
-        }
-        ApiErrorContext::ZeroTrustLogin | ApiErrorContext::ZeroTrustEnrollment => {
-            RegistrationError::ZeroTrustRegistrationFailed {
-                stage: context
-                    .zero_trust_stage()
-                    .expect("Zero Trust context has a stage"),
-                status,
-            }
-        }
+    match context.zero_trust_stage() {
+        None => api_error(status, bytes),
+        Some(_) if status == StatusCode::UNAUTHORIZED => RegistrationError::ZeroTrustLoginExpired,
+        Some(_) if status == StatusCode::FORBIDDEN => RegistrationError::ZeroTrustLoginDenied,
+        Some(stage) => RegistrationError::ZeroTrustRegistrationFailed { stage, status },
     }
 }
 
@@ -1451,6 +1504,9 @@ mod tests {
                 ])
             {
                 assert!(fallback.starts_with(path));
+                let headers = fallback.to_ascii_lowercase();
+                assert!(headers.contains("user-agent: warp for android\r\n"));
+                assert!(headers.contains("cf-client-version: a-6.35-4471\r\n"));
                 assert_eq!(
                     primary.replace(&primary_addr.to_string(), &fallback_addr.to_string()),
                     *fallback
@@ -1980,6 +2036,13 @@ mod tests {
 
     #[tokio::test]
     async fn zero_trust_assertion_is_post_only_and_device_bearer_is_patch_only() {
+        check_zero_trust_registration(None).await;
+        if let Some(ipv4) = crate::config::verified_zero_trust_ipv4_only_ingress() {
+            check_zero_trust_registration(Some(ipv4)).await;
+        }
+    }
+
+    async fn check_zero_trust_registration(ipv4_only: Option<Ipv4Addr>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = listener.local_addr().unwrap();
         let endpoint_key = MasqueKeyPair::generate();
@@ -1988,6 +2051,11 @@ mod tests {
         let registered = serde_json::to_vec(&registered).unwrap();
         let mut enrolled = enrollment(&endpoint_key);
         enrolled.id = "physical-device-456".to_owned();
+        if let Some(ipv4) = ipv4_only {
+            let endpoint = enrolled.config.peers[0].endpoint.as_mut().unwrap();
+            endpoint.v4 = format!("{ipv4}:443");
+            endpoint.v6 = "[::]:0".to_owned();
+        }
         let enrolled = serde_json::to_vec(&enrolled).unwrap();
         let server = tokio::spawn(async move {
             let post = serve_registration_response(&listener, &registered).await;
@@ -1998,7 +2066,7 @@ mod tests {
             Url::parse(&format!("http://{socket}/")).unwrap(),
         )
         .unwrap();
-        let identity = client
+        let registration = client
             .register_zero_trust(
                 &RegistrationOptions {
                     terms_accepted: true,
@@ -2008,8 +2076,12 @@ mod tests {
                 "com.cloudflare.warp://example-team.cloudflareaccess.com/auth?token=assertion-for-test",
             )
             .await
-            .unwrap()
-            .identity;
+            .unwrap();
+        if let Some(ipv4) = ipv4_only {
+            assert!(registration.endpoint.ipv4 == ipv4);
+            assert!(registration.endpoint.ipv6.is_unspecified());
+        }
+        let identity = registration.identity;
         assert_eq!(identity.access_token(), "device-bearer");
         assert_eq!(identity.device_id(), "physical-device-456");
         assert!(identity.license().is_none());
@@ -2021,6 +2093,32 @@ mod tests {
         assert!(patch.starts_with("patch /v0a4471/reg/device-123 "));
         assert!(patch.contains("authorization: bearer device-bearer"));
         assert!(!patch.contains("cf-access-jwt-assertion:"));
+        let body: serde_json::Value =
+            serde_json::from_str(post.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if cfg!(target_os = "macos") {
+            for request in [&post, &patch] {
+                assert!(request.contains(concat!(
+                    "user-agent: usque/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (macos)\r\n"
+                )));
+                assert!(request.contains(concat!(
+                    "cf-client-version: m-",
+                    env!("CARGO_PKG_VERSION"),
+                    "-1\r\n"
+                )));
+                assert!(!request.contains("android"));
+            }
+            assert_eq!(body["type"], "mac");
+            assert_eq!(body["model"], "mac");
+            let version = body["os_version"].as_str().unwrap();
+            assert!(version.contains('.') && version.split('.').all(|v| v.parse::<u32>().is_ok()));
+            assert_eq!(body["serial_number"], "");
+        } else {
+            assert!(post.contains("cf-client-version: a-6.35-4471\r\n"));
+            assert!(patch.contains("cf-client-version: a-6.35-4471\r\n"));
+            assert!(body.get("type").is_none());
+        }
     }
 
     #[tokio::test]
@@ -2057,7 +2155,7 @@ mod tests {
         let secret_body = br#"{"errors":[{"message":"assertion-for-test"}]}"#;
         assert!(matches!(
             api_error_for_context(
-                ApiErrorContext::ZeroTrustLogin,
+                ApiRequestContext::ZeroTrustLogin,
                 StatusCode::UNAUTHORIZED,
                 secret_body,
             ),
@@ -2065,7 +2163,7 @@ mod tests {
         ));
         assert!(matches!(
             api_error_for_context(
-                ApiErrorContext::ZeroTrustLogin,
+                ApiRequestContext::ZeroTrustLogin,
                 StatusCode::FORBIDDEN,
                 secret_body,
             ),
@@ -2073,14 +2171,14 @@ mod tests {
         ));
         assert!(matches!(
             api_error_for_context(
-                ApiErrorContext::ZeroTrustEnrollment,
+                ApiRequestContext::ZeroTrustEnrollment,
                 StatusCode::UNAUTHORIZED,
                 secret_body,
             ),
             RegistrationError::ZeroTrustLoginExpired
         ));
         let error = api_error_for_context(
-            ApiErrorContext::ZeroTrustEnrollment,
+            ApiRequestContext::ZeroTrustEnrollment,
             StatusCode::BAD_GATEWAY,
             secret_body,
         );
@@ -2105,6 +2203,8 @@ mod tests {
         assert_eq!(json["key_type"], "curve25519");
         assert_eq!(json["tunnel_type"], "wireguard");
         assert_eq!(json["model"], "PC");
+        assert_eq!(json["os_version"], "");
+        assert!(json.get("type").is_none());
         assert_eq!(json["locale"], "en_US");
         assert_eq!(
             BASE64_STANDARD
