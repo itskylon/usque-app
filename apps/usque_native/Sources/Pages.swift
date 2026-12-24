@@ -133,6 +133,26 @@ struct Preferences: View {
     @ObservedObject var store: Store
     @AppStorage(AppLanguage.preference) private var language = AppLanguage.system
     @AppStorage("appearance") var appearance = 0
+    @State private var pendingMode: TunnelMode?
+
+    private var modeSelection: Binding<TunnelMode> {
+        Binding(get: { store.tunnelMode }, set: { mode in
+            guard store.canEditMode, mode != store.tunnelMode else { return }
+            if store.session.connected { pendingMode = mode }
+            else { store.save(.dataPlane, mode.rawValue) }
+        })
+    }
+
+    private var modeHint: String {
+        if !store.ready { return "" }
+        if !store.supportsL4 { return L("当前配置不支持 L4 TCP。") }
+        if let live = store.session.tunnelMode, live != store.tunnelMode {
+            return String(format: L("当前仍在使用 %@，新模式尚未生效。"), live.title)
+        }
+        if store.tunnelMode == .l4 { return L("仅使用 HTTP/3，不转发普通 UDP 流量。") }
+        return L("支持 TCP 和 UDP。自动选择协议时不会切换到 L4。")
+    }
+
     private func selection(_ key: Setting) -> Binding<Int> {
         Binding(get: { store.value(key) }, set: { store.save(key, $0) })
     }
@@ -158,12 +178,32 @@ struct Preferences: View {
                     hint: L("仅在独立启动引擎时发起连接"), available: true)
         }
         Panel(L("网络")) {
+            Line(L("隧道模式"), "point.3.connected.trianglepath.dotted", note: modeHint) {
+                Picker(L("隧道模式"), selection: modeSelection) {
+                    Text(verbatim: TunnelMode.connectIP.title).tag(TunnelMode.connectIP)
+                    Text(L("L4 TCP（实验性）")).tag(TunnelMode.l4)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 264)
+                    .disabled(!store.canEditMode)
+            }
+            .alert(L("切换隧道模式？"), isPresented: Binding(
+                get: { pendingMode != nil }, set: { if !$0 { pendingMode = nil } }
+            ), presenting: pendingMode) { mode in
+                Button(L("取消"), role: .cancel) {}.keyboardShortcut(.defaultAction)
+                Button(L("切换")) { store.save(.dataPlane, mode.rawValue) }
+            } message: { mode in
+                Text(verbatim: String(format: L("切换到 %@ 需要重新连接 WARP，现有连接会中断。"), mode.title))
+            }
+            Divider()
             Line(L("传输协议"), "arrow.up.arrow.down") {
-                Picker(L("协议"), selection: selection(.transport)) {
-                    Text(L("自动")).tag(1)
-                    Text("HTTP/3").tag(2)
-                    Text("HTTP/2").tag(3)
-                }.labelsHidden().frame(width: 170)
+                if store.tunnelMode == .l4 {
+                    Label("HTTP/3", systemImage: "lock").foregroundStyle(.secondary)
+                } else {
+                    Picker(L("协议"), selection: selection(.transport)) {
+                        Text(L("自动")).tag(1)
+                        Text("HTTP/3").tag(2)
+                        Text("HTTP/2").tag(3)
+                    }.labelsHidden().frame(width: 170)
+                }
             }
             Divider()
             Line(L("IP 类型"), "globe") {
@@ -255,6 +295,7 @@ struct Diagnostics: View {
             Divider()
             Line(L("系统代理支持"), "display") { Text(!store.ready ? "—" : store.caps.int(4) == 1 ? L("可用") : L("不可用")) }
         }
+        if let timings = store.session.l4Timings { L4TimingPanel(timings: timings) }
         Panel(L("标准诊断")) {
             Line(L("网络检查"), "waveform.path.ecg", note: [1:L("排队中"),2:L("正在检查"),3:L("正在取消"),4:L("检查完成"),5:L("检查失败"),6:L("已取消")][run.int(2)] ?? L("由本地引擎检查网络连接")) {
                 Button(store.checking ? L("取消检查") : L("开始检查")) { store.runDiagnostics() }

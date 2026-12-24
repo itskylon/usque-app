@@ -518,6 +518,27 @@ async fn shared_session_serves_parallel_connects_socks_http_and_half_close_witho
             assert!(matches!(rejected, Err(crate::tcp::DialError::Rejected(403))));
             assert_eq!(client.snapshot().sessions, 1);
             assert_eq!(targets.lock().unwrap().len(), 26);
+            let wrapped = crate::stream_client::StreamClient::l4(client.clone());
+            let dns_stream = wrapped.connect(
+                TcpTarget::new("resolver.test", 443).unwrap(),
+                Instant::now() + Duration::from_secs(1), &cancel, FlowClass::Dns,
+            ).await.unwrap();
+            drop(dns_stream);
+            let stages = wrapped.snapshot().timings.unwrap();
+            assert_eq!(stages.queue.unwrap().samples, 25);
+            assert_eq!(stages.connect.unwrap().samples, 25);
+            assert!(stages.dns.is_none());
+            let resolution = crate::dns::CandidateResolution::test_queries(
+                async { Ok(vec!["198.51.100.1".parse().unwrap()]) }, std::future::pending(),
+            );
+            let business = crate::tcp_candidates::connect_candidates(
+                wrapped, resolution, 443, Instant::now() + Duration::from_secs(1), &cancel,
+            ).await.unwrap();
+            drop(business);
+            let stages = client.snapshot().timings.unwrap();
+            assert_eq!(stages.dns.unwrap().samples, 1);
+            assert_eq!(stages.queue.unwrap().samples, 26);
+            assert_eq!(stages.connect.unwrap().samples, 26);
             socks.shutdown().await; http.shutdown().await;
             client.shutdown().await;
             drop(server);

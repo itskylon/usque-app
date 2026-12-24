@@ -14,6 +14,7 @@ struct Behavior(Duration, Result<(), DialError>);
 #[derive(Default)]
 struct State {
     calls: Mutex<Vec<(IpAddr, Instant)>>,
+    dns: Mutex<Vec<Duration>>,
     tokens: Mutex<Vec<CancellationToken>>,
     live: AtomicUsize,
     peak: AtomicUsize,
@@ -75,6 +76,10 @@ impl Dialer {
 }
 #[async_trait::async_trait]
 impl TcpDialer for Dialer {
+    fn record_dns_duration(&self, elapsed: Duration) {
+        self.state.dns.lock().unwrap().push(elapsed);
+    }
+
     async fn connect(
         &self,
         target: TcpTarget,
@@ -237,6 +242,44 @@ async fn cancellation_wakes_an_idle_real_stack_without_another_packet() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn l4_stage_timings_count_only_the_first_usable_business_dns_answer() {
+    let dialer = Dialer::new([(v4(1), Behavior(ms(100), Ok(())))]);
+    let cancellation = CancellationToken::new();
+    for class in [FlowClass::Business, FlowClass::Dns] {
+        let resolution = CandidateResolution::test_queries(
+            async {
+                tokio::time::sleep(ms(30)).await;
+                Ok(vec![v4(1)])
+            },
+            async {
+                tokio::time::sleep(ms(10)).await;
+                Ok(vec![IpAddr::from([0u16; 8])])
+            },
+        );
+        connect_candidates_with_address_for_class(
+            dialer.clone(),
+            resolution,
+            443,
+            deadline(),
+            &cancellation,
+            class,
+        )
+        .await
+        .unwrap();
+    }
+    connect_candidates(
+        dialer.clone(),
+        CandidateResolution::from_addresses(vec![v4(1)]),
+        443,
+        deadline(),
+        &cancellation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*dialer.state.dns.lock().unwrap(), vec![ms(30)]);
 }
 
 #[tokio::test(start_paused = true)]

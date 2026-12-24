@@ -27,6 +27,8 @@ impl L4Metrics {
     }
     pub(crate) fn snapshot(&self) -> usque_core::L4Snapshot {
         let mut snapshot = self.value.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // An empty message advertises timing support before the first business flow.
+        snapshot.timings.get_or_insert_default();
         snapshot.performance = Some(self.performance.snapshot());
         snapshot
     }
@@ -163,6 +165,7 @@ impl AsRef<[u8]> for OwnedBuffer {
 }
 
 pub(crate) struct OpenRequest {
+    pub(crate) requested_at: Instant,
     pub(crate) target: TcpTarget,
     pub(crate) deadline: Instant,
     pub(crate) cancellation: CancellationToken,
@@ -192,6 +195,8 @@ pub(crate) struct Flow {
 
 #[derive(Default)]
 pub(crate) struct FlowState {
+    business_requested_at: Option<Instant>,
+    pub(crate) submitted_at: Option<Instant>,
     pub(crate) incoming: VecDeque<Bytes>,
     pub(crate) outgoing: VecDeque<Bytes>,
     pub(crate) incoming_bytes: usize,
@@ -207,6 +212,15 @@ pub(crate) struct FlowState {
     pub(crate) writer: Option<Waker>,
     budget_waiter: Option<Arc<BudgetWaiter>>,
     pub(crate) interim_responses: u8,
+}
+
+impl FlowState {
+    pub(crate) fn new(business_requested_at: Option<Instant>) -> Self {
+        Self {
+            business_requested_at,
+            ..Self::default()
+        }
+    }
 }
 
 impl Flow {
@@ -240,7 +254,12 @@ impl Flow {
     }
 
     pub(crate) fn accept(self: &Arc<Self>) {
-        self.lock().accepted = true;
+        let accepted_at = Instant::now();
+        let timing = {
+            let mut state = self.lock();
+            state.accepted = true;
+            state.business_requested_at.zip(state.submitted_at)
+        };
         self._pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -250,6 +269,17 @@ impl Flow {
                 m.connect_successes += 1;
                 m.connect_latency_us =
                     self.started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if let Some((requested_at, submitted_at)) = timing {
+                    let stages = m.timings.get_or_insert_default();
+                    stages
+                        .queue
+                        .get_or_insert_default()
+                        .observe(submitted_at - requested_at);
+                    stages
+                        .connect
+                        .get_or_insert_default()
+                        .observe(accepted_at - submitted_at);
+                }
             });
             self.delivered.store(true, Ordering::Release);
             let _ = reply.send(Ok(Box::new(L4Stream(self.clone()))));

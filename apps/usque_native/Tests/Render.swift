@@ -15,9 +15,17 @@ import SwiftUI
     let defaults = UserDefaults.standard
     let original = defaults.object(forKey: "appearance")
     defer { window.close(); defaults.set(original, forKey: "appearance") }
+    // Mount the offscreen window before switching. AppKit can propagate the
+    // appearance to its windows a few run-loop turns after updating NSApp.
+    window.layoutIfNeeded()
+    window.displayIfNeeded()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.15))
     for choice in [2, 1, 0] {
         defaults.set(choice, forKey: "appearance")
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        } while window.effectiveAppearance.name != NSApp.effectiveAppearance.name && Date() < deadline
         window.layoutIfNeeded()
         let dark = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         precondition(choice == 0 ? NSApp.appearance == nil : dark == (choice == 2))
@@ -49,15 +57,15 @@ import SwiftUI
     let icon = CommandLine.arguments[2]
     NSApp.applicationIconImage = NSImage(contentsOfFile: icon)
     store.engine = Engine(socketPath: "/nonexistent")
-    store.caps = [1,2,3,4,17,25].reduce(Wire()) { $0.setting($1, 1) }
+    store.caps = [1,2,3,4,17,25,26,28].reduce(Wire()) { $0.setting($1, 1) }
     let proxy = Wire().setting(1,"127.0.0.1:1088").setting(2,"127.0.0.1:8080")
     let profile = Wire().setting(1,"preview").setting(2,"KnWork").setting(4,1).setting(6,1).setting(7,1280)
-        .setting(13,proxy).setting(15, Wire().setting(2,1).setting(3,1))
+        .setting(13,proxy).setting(15, Wire().setting(2,1).setting(3,1)).setting(19,1)
     store.catalog = Wire().setting(1,profile).setting(2,"preview").setting(4,profile)
     let stats = Wire().setting(1,452).setting(2,19_080_775).setting(3,126_368_532)
     let geo = Wire().setting(2,"SG").setting(3,"Singapore")
     let exit = Wire().setting(1,"192.0.2.42").setting(3,geo)
-    let live = Wire().setting(1,5).setting(2,"h3").setting(3,"ipv4").setting(6,stats).setting(7,exit)
+    let live = Wire().setting(1,5).setting(2,"h3").setting(3,"ipv4").setting(6,stats).setting(7,exit).setting(19,1)
         .setting(9,1).appending(15,Wire().setting(1,2).setting(2,3).setting(3,"127.0.0.1:1088"))
         .appending(15,Wire().setting(1,3).setting(2,3).setting(3,"127.0.0.1:8080"))
     let metrics = Wire().setting(4, 48).setting(5, 1).setting(18, 1).setting(56, 1).setting(59, 1)
@@ -103,9 +111,11 @@ import SwiftUI
         ("RouteManual",390,480,.traffic,false),
         ("DNS",504,188,.home,true), ("DNSLong",504,238,.home,false),
         ("Sites",566,500,.home,true), ("Timing",520,450,.home,true),
-        ("Settings",1050,680,.preferences,true), ("Proxy",1050,680,.proxy,false),
+        ("Settings",1050,720,.preferences,true), ("SettingsL4",976,720,.preferences,false),
+        ("Proxy",1050,680,.proxy,false),
         ("Enrollment",540,345,.accounts,false),
         ("Routing",976,656,.routing,false), ("Diagnostics",976,656,.diagnostics,true),
+        ("DiagnosticsL4",976,656,.diagnostics,true), ("DiagnosticsL4Light",976,656,.diagnostics,false),
         ("Accounts",1050,680,.accounts,true), ("Offline",1120,704,.home,true),
         ("OfflineLight",1120,704,.home,false), ("BusyLight",976,850,.home,false),
         ("Recovery",976,850,.home,true)
@@ -155,7 +165,24 @@ import SwiftUI
             let error = Wire().setting(1, EngineError.recoveryCode)
             store.session = Session(raw: Wire().setting(1, 10).setting(8, error).setting(9, 5))
         }
+        if name == "SettingsL4" {
+            store.catalog = store.catalog.setting(4, profile.setting(19,2))
+            store.session = Session(raw: overview.raw.setting(19,2))
+        } else if name == "Proxy" {
+            store.catalog = store.catalog.setting(4, profile)
+            store.session = overview
+        }
+        if name.hasPrefix("DiagnosticsL4") {
+            func stage(_ samples: Int, _ first: Int, _ last: Int, _ max: Int, _ total: Int) -> Wire {
+                Wire().setting(1, samples).setting(2, first).setting(3, last).setting(4, max).setting(5, total)
+            }
+            let timings = Wire().setting(1, stage(6, 103300, 43500, 215000, 480000))
+                .setting(2, stage(10, 480, 51, 1030, 3210))
+                .setting(3, stage(10, 92000, 60000, 210500, 870000))
+            store.session = Session(raw: overview.raw.setting(19, 2).setting(20, Wire().setting(24, timings)))
+        }
         if name == "Accounts" {
+            store.session = overview
             store.catalog = store.catalog.appending(1, profile.setting(1, "spare").setting(2, "Personal"))
         }
         store.section = page

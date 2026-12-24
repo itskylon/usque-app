@@ -47,6 +47,11 @@ impl StreamClient {
 }
 #[async_trait]
 impl TcpDialer for StreamClient {
+    fn record_dns_duration(&self, elapsed: std::time::Duration) {
+        if let Some(client) = &self.l4 {
+            client.record_dns_duration(elapsed);
+        }
+    }
     fn is_ready(&self) -> bool {
         matches!(*self.health.borrow(), RuntimeHealth::Connected { .. })
             && self.proxy.as_ref().is_none_or(|p| p.is_ready())

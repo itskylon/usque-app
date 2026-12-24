@@ -53,8 +53,8 @@ the unsupported-engine warning until another mode is chosen.
 The Home readout and Network quality page show the running data plane, not
 just the saved preference. A ready QUIC connection does not mean CONNECT is
 allowed, so the CONNECT-verified indicator appears only after a real CONNECT
-succeeds; Doctor's QUIC handshake probe does not set it. L4 does not add any
-automatic destination probe.
+succeeds; Doctor's QUIC handshake probe does not set it. A Gateway DNS
+connection can satisfy this check without contacting a business website.
 
 ## Implementation reference
 
@@ -216,6 +216,28 @@ network and QUIC-session generations are checked before publishing results.
 Credentials and endpoint context are immutable within their cancelled runtime
 scope. Account replacement stops the old scope rather than reusing its work.
 
+When Zero Trust supplies a dynamic Cloudflare Gateway DoH endpoint, the
+standalone L4 runtime prepares its TLS/HTTP/2 connection in the background
+on startup and reconnect. Only the Gateway hostname is resolved through the
+existing WARP DNS path during warmup. The app sends no synthetic business
+query. Warmup skips a busy connection setup. A foreground lookup can join
+a quick warmup. After one quarter of its remaining budget (at most 250 ms)
+it cancels a stalled warmup and takes over setup under the original deadline.
+
+Business queries use the live HTTP/2 pool before looking up the Gateway host
+again. A slow request can race another address after 250 ms. The pool retires
+idle connections after 60 seconds or 1,000 requests. No Gateway IP is pinned.
+
+Internal proxy lookups share in-flight requests by hostname and record type.
+Each Gateway resolver keeps at most 256 entries in memory. A and AAAA reuse
+is limited by the shortest answer TTL (including aliases), HTTP freshness
+and a 30-second cap. An empty family with a valid SOA gets at most 5 seconds,
+bounded by both the SOA TTL and MINIMUM. Errors, NXDOMAIN and zero TTLs are
+never reused for later lookups. Every hit rechecks current routing rules.
+Account, network or tunnel changes invalidate reuse. Raw client DNS messages,
+local DNS and chain exits keep their existing behavior. No direct fallback
+is introduced.
+
 HTTP/SOCKS5 chain exits also reserve 16 DNS streams and 80 pending DNS dials,
 separately from ordinary TCP and UDP-association control connections. DNS keeps
 its class through proxy-endpoint address racing and the underlying L4 dialer,
@@ -239,6 +261,15 @@ stream and DNS counters, buffer pressure, TUN/half-open counts and migration
 ownership. Unknown status is not success. CONNECT-IP payload and DATAGRAM
 metrics are unsupported in L4. Application bytes and outer QUIC bytes remain
 separate. Added counters contain no target names/IPs, DNS content, CIDs or keys.
+
+The native macOS Diagnostics page reads optional L4 timing aggregates from
+the running engine. DNS measures the wait for the first usable address when
+the proxy performs a lookup. Queue time runs from the dial request to HTTP/3
+submission. CONNECT time ends at the successful 2xx response. Internal DNS
+streams are excluded. Each stage has its own sample count, first, latest,
+mean and maximum. Different rows can describe different requests. Missing
+samples appear as a dash. The website timing details report TLS for the
+app's own probes separately.
 
 Windows continues to use the Agent transaction, exact endpoint/protocol/generation
 leases, packet ring, WFP and restoration journal. Local interface addresses come

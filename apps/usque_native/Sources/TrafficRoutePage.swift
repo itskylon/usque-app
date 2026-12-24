@@ -338,7 +338,7 @@ private struct ConnectionPathCard: View {
                 Text(date.formatted(.dateTime.hour().minute().second().locale(AppLanguage.current.locale)))
                 Spacer(minLength: 1)
                 if let observation { Text(observation.detail).monospacedDigit() }
-                else { Text(store.session.raw.string(2).uppercased()).fontWeight(.medium) }
+                else { Text(store.session.transportLabel.uppercased()).fontWeight(.medium) }
             } else {
                 Text(isTesting ? L("正在检测") : L("未检测"))
             }

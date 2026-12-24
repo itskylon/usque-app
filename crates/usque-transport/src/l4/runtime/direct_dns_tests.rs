@@ -270,3 +270,38 @@ async fn final_proxy_encrypted_direct_dns_fails_closed_without_plaintext_fallbac
         }
     }
 }
+
+#[test]
+fn warmup_only_targets_dynamic_zero_trust_gateway_doh() {
+    let identity = usque_core::IdentityProvider::zero_trust("test-team").unwrap();
+    let mut profile = Profile {
+        warp_dns: usque_core::WarpDnsSettings {
+            mode: usque_core::WarpDnsMode::Doh,
+            server_name: "dynamic-123.cloudflare-gateway.com".into(),
+            doh_path: "/dns-query".into(),
+            port: 443,
+            bootstrap_ips: vec![],
+        },
+        ..Default::default()
+    };
+    assert!(should_preconnect_gateway(&profile, Some(&identity)));
+    assert!(!should_preconnect_gateway(&profile, None));
+    assert!(!should_preconnect_gateway(
+        &profile,
+        Some(&usque_core::IdentityProvider::Consumer)
+    ));
+    profile
+        .warp_dns
+        .bootstrap_ips
+        .push("192.0.2.53".parse().unwrap());
+    assert!(!should_preconnect_gateway(&profile, Some(&identity)));
+    profile.warp_dns.bootstrap_ips.clear();
+    for host in [
+        "dns.example",
+        "sub.id.cloudflare-gateway.com",
+        "cloudflare-gateway.com",
+    ] {
+        profile.warp_dns.server_name = host.into();
+        assert!(!should_preconnect_gateway(&profile, Some(&identity)));
+    }
+}

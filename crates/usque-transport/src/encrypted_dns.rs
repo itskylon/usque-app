@@ -6,7 +6,7 @@ use crate::socket::socket_handle;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -179,11 +179,92 @@ impl FinalDohResolver {
             ),
         }))
     }
+    /// Opt in only for the account's dynamic Gateway on the L4 runtime.
+    pub(crate) fn enable_gateway_reuse(&self) {
+        self.inner.bootstrap_gate.get_or_init(Default::default);
+    }
+
+    pub(crate) fn gateway_cache_generation(&self) -> Option<(u64, u64)> {
+        let inner = &self.inner;
+        inner.bootstrap_gate.get()?;
+        inner.sync_generation();
+        let DnsConnector::Final { dialer, .. } = &inner.connector else {
+            return None;
+        };
+        if inner.lifetime.is_cancelled() || !dialer.is_ready() {
+            return None;
+        }
+        let generation = inner.connection_generation();
+        Some((
+            generation.network_generation,
+            generation.session_generation?,
+        ))
+    }
+
+    pub(crate) fn gateway_cache(&self) -> &crate::dns::GatewayCache {
+        self.inner.gateway_cache.get_or_init(Default::default)
+    }
+
+    /// Prepare the tunnel-bound TLS/H2 transport only. No synthetic lookup is sent.
+    pub(crate) async fn preconnect(&self) -> Result<(), DirectDnsError> {
+        let inner = &self.inner;
+        let Some(gate) = inner.bootstrap_gate.get() else {
+            return Ok(());
+        };
+        // Register before taking the gate so a concurrent waiter cannot miss us.
+        let preempted = gate.preempt_warmup.notified();
+        let Ok(_opening) = gate.opening.try_lock() else {
+            // A real lookup or another preconnect already owns bootstrap.
+            return Ok(());
+        };
+        let context = DirectDnsQueryContext {
+            network_generation: inner.protector.network_generation().unwrap_or_default(),
+            deadline: Instant::now() + crate::final_dns::DOH_CANDIDATE_LIMIT,
+        };
+        let epoch = inner.query_epoch(context)?;
+        let prepare = async {
+            inner.ensure_epoch(context, &epoch)?;
+            if inner.has_usable_doh() {
+                return Ok(());
+            }
+            let epoch = &epoch;
+            inner
+                .final_candidates(context, epoch, |ip, context| async move {
+                    let reservation = inner
+                        .acquire_doh(context, epoch, &mut Vec::new(), None, Some(ip))
+                        .await?;
+                    // Warmup opens a transport without using a DNS request from its quota.
+                    reservation
+                        .connection
+                        .queries
+                        .fetch_sub(1, Ordering::AcqRel);
+                    Ok(())
+                })
+                .await
+        };
+        tokio::select! {
+            biased;
+            _ = epoch.cancelled() => Err(DirectDnsError::NetworkChanged),
+            result = timeout_at(context.deadline, prepare) => result.map_err(|_| DirectDnsError::Timeout)?,
+            _ = preempted => Err(DirectDnsError::Cancelled),
+        }
+    }
+
     pub(crate) async fn query(
         &self,
         query: &[u8],
         deadline: Instant,
     ) -> Result<Bytes, DirectDnsError> {
+        self.query_answer(query, deadline)
+            .await
+            .map(|answer| answer.wire)
+    }
+
+    pub(crate) async fn query_answer(
+        &self,
+        query: &[u8],
+        deadline: Instant,
+    ) -> Result<EncryptedAnswer, DirectDnsError> {
         self.inner
             .query(
                 Bytes::copy_from_slice(query),
@@ -362,8 +443,16 @@ impl DirectDnsResolver {
                 .map(Bytes::from)
                 .map_err(|_| DirectDnsError::QueryFailed)
             }
-            Self::Doh(resolver) => resolver.inner.query(wire_query, context).await,
-            Self::Dot(resolver) => resolver.inner.query(wire_query, context).await,
+            Self::Doh(resolver) => resolver
+                .inner
+                .query(wire_query, context)
+                .await
+                .map(|answer| answer.wire),
+            Self::Dot(resolver) => resolver
+                .inner
+                .query(wire_query, context)
+                .await
+                .map(|answer| answer.wire),
         }
     }
 
@@ -417,6 +506,83 @@ enum ResolverPool {
     Dot(Box<[Mutex<Option<DotConnection>>; MAX_CONNECTIONS]>),
 }
 
+/// Keep HTTP freshness metadata with the winning response across retries and
+/// address races. Raw DNS relays always receive the original, unmodified wire.
+pub(crate) struct EncryptedAnswer {
+    pub(crate) wire: Bytes,
+    freshness: Option<DohFreshness>,
+}
+
+impl EncryptedAnswer {
+    pub(crate) fn expires(&self, positive: bool) -> Option<Instant> {
+        let http = self.freshness.as_ref()?;
+        let ttl = crate::split_dns::address_cache_ttl(&self.wire, positive)?;
+        let remaining = ttl.min(http.max_age).saturating_sub(http.age);
+        let cap = if positive { 30 } else { 5 };
+        Some(http.received + Duration::from_secs(remaining.min(cap).into()))
+    }
+}
+
+struct DohFreshness {
+    received: Instant,
+    age: u32,
+    max_age: u32,
+}
+
+impl DohFreshness {
+    fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
+        let mut ages = headers.get_all(http::header::AGE).iter();
+        let age = match ages.next() {
+            Some(value) => value.to_str().ok()?.trim().parse().ok()?,
+            None => 0,
+        };
+        if ages.next().is_some() {
+            return None;
+        }
+        let mut max_age = u32::MAX;
+        for value in headers.get_all(http::header::CACHE_CONTROL) {
+            for directive in value.to_str().ok()?.split(',') {
+                let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
+                let name = name.trim();
+                if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache") {
+                    return None;
+                }
+                if name.eq_ignore_ascii_case("max-age") {
+                    max_age = max_age.min(value.trim().trim_matches('"').parse().ok()?);
+                }
+            }
+        }
+        Some(Self {
+            received: Instant::now(),
+            age,
+            max_age,
+        })
+    }
+}
+
+#[derive(Default)]
+struct GatewayBootstrap {
+    opening: Mutex<()>,
+    preempt_warmup: Notify,
+}
+
+impl GatewayBootstrap {
+    async fn foreground(&self, deadline: Instant) -> MutexGuard<'_, ()> {
+        // Share a fast handshake. A speculative one gets at most a quarter of
+        // this question's remaining budget, capped at one address-family hedge.
+        let now = Instant::now();
+        let grace = (deadline.saturating_duration_since(now) / 4).min(HAPPY_EYEBALLS_DELAY);
+        let opening = self.opening.lock();
+        tokio::pin!(opening);
+        if let Ok(guard) = timeout_at(now + grace, &mut opening).await {
+            return guard;
+        }
+        // Keep our FIFO position. Only speculative work listens for this signal.
+        self.preempt_warmup.notify_waiters();
+        opening.await
+    }
+}
+
 struct EncryptedResolver {
     settings: DirectDnsSettings,
     connector: DnsConnector,
@@ -425,6 +591,9 @@ struct EncryptedResolver {
     queue: Arc<QueueMetrics>,
     tls: Arc<ClientConfig>,
     pool: ResolverPool,
+    // Per-resolver only. Never share an endpoint or a DNS answer across sessions.
+    bootstrap_gate: OnceLock<GatewayBootstrap>,
+    gateway_cache: OnceLock<crate::dns::GatewayCache>,
     epoch: StdMutex<PoolEpoch>,
     lifetime: CancellationToken,
     query_permits: Arc<Semaphore>,
@@ -445,8 +614,24 @@ struct DohConnection {
     active: AtomicUsize,
     last_used: StdMutex<Instant>,
     closed: Arc<AtomicBool>,
+    confirmed: AtomicBool,
     cancellation: CancellationToken,
     _driver: AbortOnDropHandle<()>,
+}
+
+impl DohConnection {
+    fn obsolete(&self, generation: ConnectionGeneration) -> bool {
+        self.generation != generation
+            || self.closed.load(Ordering::Acquire)
+            || self.cancellation.is_cancelled()
+            || self.queries.load(Ordering::Acquire) >= MAX_QUERIES_PER_CONNECTION
+            || Instant::now().duration_since(
+                *self
+                    .last_used
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            ) >= IDLE_TIMEOUT
+    }
 }
 
 impl Drop for DohConnection {
@@ -606,6 +791,8 @@ impl EncryptedResolver {
             ResolverPool::Dot(Box::new(std::array::from_fn(|_| Mutex::new(None))))
         };
         let inner = Arc::new(EncryptedResolver {
+            bootstrap_gate: OnceLock::new(),
+            gateway_cache: OnceLock::new(),
             settings,
             protector,
             quality,
@@ -697,6 +884,18 @@ impl EncryptedResolver {
         Ok(())
     }
 
+    fn ensure_epoch(
+        &self,
+        context: DirectDnsQueryContext,
+        epoch: &CancellationToken,
+    ) -> Result<(), DirectDnsError> {
+        self.ensure_current(context)?;
+        if epoch.is_cancelled() {
+            return Err(DirectDnsError::NetworkChanged);
+        }
+        Ok(())
+    }
+
     fn connection_generation(&self) -> ConnectionGeneration {
         ConnectionGeneration {
             network_generation: self.protector.network_generation().unwrap_or_default(),
@@ -719,6 +918,9 @@ impl EncryptedResolver {
     fn clear_idle_pool(&self, all: bool) {
         let generation = self.connection_generation();
         let now = Instant::now();
+        if let Some(cache) = self.gateway_cache.get() {
+            cache.maintain(now, all);
+        }
         match &self.pool {
             ResolverPool::Doh(slots) => {
                 for slot in slots.iter() {
@@ -764,7 +966,7 @@ impl EncryptedResolver {
         &self,
         query: Bytes,
         mut context: DirectDnsQueryContext,
-    ) -> Result<Bytes, DirectDnsError> {
+    ) -> Result<EncryptedAnswer, DirectDnsError> {
         context.deadline = context.deadline.min(Instant::now() + QUERY_TIMEOUT);
         let direct = matches!(self.connector, DnsConnector::Direct);
         let _buffer = match &self.connector {
@@ -827,106 +1029,243 @@ impl EncryptedResolver {
         result
     }
 
+    async fn next_bootstrap(
+        candidates: &mut crate::dns::CandidateResolution,
+        excluded: Option<IpAddr>,
+    ) -> Vec<IpAddr> {
+        while let Some(result) = candidates.next().await {
+            if let Ok(mut addresses) = result {
+                addresses.retain(|ip| Some(*ip) != excluded);
+                if !addresses.is_empty() {
+                    addresses.truncate(usque_core::config::MAX_DIRECT_DNS_BOOTSTRAP_IPS);
+                    return addresses;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    async fn final_candidates<T, F, Fut>(
+        &self,
+        context: DirectDnsQueryContext,
+        epoch: &CancellationToken,
+        mut attempt: F,
+    ) -> Result<T, DirectDnsError>
+    where
+        F: FnMut(IpAddr, DirectDnsQueryContext) -> Fut,
+        Fut: std::future::Future<Output = Result<T, QueryFailure>>,
+    {
+        let DnsConnector::Final {
+            bootstrap,
+            candidate_limit,
+            ..
+        } = &self.connector
+        else {
+            return Err(DirectDnsError::Unsupported);
+        };
+        let mut pending_bootstrap = None;
+        let bootstrap_ips = if self.settings.bootstrap_ips.is_empty() {
+            let resolver = bootstrap
+                .as_ref()
+                .ok_or(DirectDnsError::BootstrapUnavailable)?;
+            let mut candidates = resolver
+                .resolve_candidates(&self.settings.server_name, context.deadline)
+                .map_err(|_| DirectDnsError::BootstrapUnavailable)?;
+            let addresses = Self::next_bootstrap(&mut candidates, None).await;
+            if addresses.is_empty() {
+                return Err(DirectDnsError::BootstrapUnavailable);
+            }
+            pending_bootstrap = Some(candidates);
+            addresses
+        } else {
+            self.settings.bootstrap_ips.clone()
+        };
+        crate::final_dns::query_doh(
+            &bootstrap_ips,
+            context.deadline,
+            *candidate_limit,
+            async move {
+                if let Some(mut candidates) = pending_bootstrap {
+                    return Self::next_bootstrap(&mut candidates, None).await;
+                }
+                Vec::new()
+            },
+            |ip, deadline| {
+                let context = DirectDnsQueryContext {
+                    deadline,
+                    ..context
+                };
+                let candidate = attempt(ip, context);
+                async move {
+                    let result = candidate.await;
+                    self.ensure_epoch(context, epoch)
+                        .map_err(|error| error.to_string())?;
+                    result.map_err(|failure| failure.error.to_string())
+                }
+            },
+        )
+        .await
+        .map_err(|code| match code.as_str() {
+            "DNS query timed out" | "DNS candidate timed out" | "timeout" => {
+                DirectDnsError::Timeout
+            }
+            "tls_failed" => DirectDnsError::TlsFailed,
+            "alpn_mismatch" => DirectDnsError::AlpnMismatch,
+            "cancelled" => DirectDnsError::Cancelled,
+            "network_changed" => DirectDnsError::NetworkChanged,
+            "busy" => DirectDnsError::Busy,
+            "invalid_response" => DirectDnsError::InvalidResponse,
+            "http_rejected" => DirectDnsError::HttpRejected,
+            "invalid_content_type" => DirectDnsError::InvalidContentType,
+            "response_too_large" => DirectDnsError::ResponseTooLarge,
+            "connect_failed" => DirectDnsError::ConnectFailed,
+            _ => DirectDnsError::QueryFailed,
+        })
+    }
+
+    /// Keep the original two-attempt ceiling while the primary request is
+    /// still in flight. A slow connection must not monopolize a short deadline.
+    async fn gateway_hedge(
+        &self,
+        query: Bytes,
+        context: DirectDnsQueryContext,
+        epoch: &CancellationToken,
+        gate: &GatewayBootstrap,
+        primary: IpAddr,
+    ) -> Result<EncryptedAnswer, QueryFailure> {
+        sleep(HAPPY_EYEBALLS_DELAY).await;
+        let opening = gate.foreground(context.deadline).await;
+        self.ensure_epoch(context, epoch)?;
+        let reservation = if let Some(other) = self.try_pooled_doh(context, Some(primary))? {
+            other
+        } else {
+            let DnsConnector::Final {
+                bootstrap: Some(resolver),
+                ..
+            } = &self.connector
+            else {
+                return Err(DirectDnsError::Unsupported.into());
+            };
+            let mut candidates = resolver
+                .resolve_candidates(&self.settings.server_name, context.deadline)
+                .map_err(|_| DirectDnsError::BootstrapUnavailable)?;
+            let ip = Self::next_bootstrap(&mut candidates, Some(primary))
+                .await
+                .into_iter()
+                .next()
+                .ok_or(DirectDnsError::BootstrapUnavailable)?;
+            self.ensure_epoch(context, epoch)?;
+            self.acquire_doh(context, epoch, &mut Vec::new(), Some(primary), Some(ip))
+                .await?
+        };
+        drop(opening);
+        self.exchange_doh(query, context, reservation).await
+    }
+
+    async fn query_pooled_gateway(
+        &self,
+        query: Bytes,
+        context: DirectDnsQueryContext,
+        epoch: &CancellationToken,
+        gate: &GatewayBootstrap,
+        reservation: DohReservation,
+    ) -> Result<EncryptedAnswer, DirectDnsError> {
+        let connection = reservation.connection.clone();
+        let hedge = self.gateway_hedge(
+            query.clone(),
+            context,
+            epoch,
+            gate,
+            connection.endpoint.ip(),
+        );
+        let result = tokio::select! {
+            biased;
+            reply = self.exchange_doh(query, context, reservation) => reply,
+            Ok(reply) = hedge => {
+                // Prefer the successful peer on the next request. Existing
+                // streams keep their own Arc until they have finished.
+                connection.closed.store(true, Ordering::Release);
+                Ok(reply)
+            }
+        };
+        self.ensure_epoch(context, epoch)?;
+        result.map_err(|failure| {
+            if failure.error.permits_retry() || failure.error == DirectDnsError::Timeout {
+                connection.closed.store(true, Ordering::Release);
+            }
+            failure.error
+        })
+    }
+
     async fn query_with_retry(
         &self,
         query: Bytes,
         context: DirectDnsQueryContext,
         epoch: &CancellationToken,
-    ) -> Result<Bytes, DirectDnsError> {
+    ) -> Result<EncryptedAnswer, DirectDnsError> {
         if let DnsConnector::Final {
-            bootstrap,
-            candidate_limit,
-            ..
+            candidate_limit, ..
         } = &self.connector
         {
-            let mut pending_bootstrap = None;
-            let bootstrap_ips = if self.settings.bootstrap_ips.is_empty() {
-                let resolver = bootstrap
-                    .as_ref()
-                    .ok_or(DirectDnsError::BootstrapUnavailable)?;
-                let mut candidates = resolver
-                    .resolve_candidates(&self.settings.server_name, context.deadline)
-                    .map_err(|_| DirectDnsError::BootstrapUnavailable)?;
-                let mut addresses = Vec::new();
-                while let Some(result) = candidates.next().await {
-                    if let Ok(mut values) = result
-                        && !values.is_empty()
+            let mut opening = None;
+            if let Some(gate) = self.bootstrap_gate.get() {
+                for attempt in 0..2 {
+                    self.ensure_epoch(context, epoch)?;
+                    // Existing H2 capacity is independent of a slow new handshake.
+                    let reservation = if let Some(ready) = self.try_pooled_doh(context, None)? {
+                        ready
+                    } else {
+                        let guard = gate.foreground(context.deadline).await;
+                        self.ensure_epoch(context, epoch)?;
+                        let Some(ready) = self.try_pooled_doh(context, None)? else {
+                            opening = Some(guard);
+                            break;
+                        };
+                        ready
+                    };
+                    let hot = DirectDnsQueryContext {
+                        deadline: context.deadline.min(Instant::now() + *candidate_limit),
+                        ..context
+                    };
+                    match self
+                        .query_pooled_gateway(query.clone(), hot, epoch, gate, reservation)
+                        .await
                     {
-                        values.truncate(usque_core::config::MAX_DIRECT_DNS_BOOTSTRAP_IPS);
-                        addresses = values;
-                        break;
-                    }
-                }
-                if addresses.is_empty() {
-                    return Err(DirectDnsError::BootstrapUnavailable);
-                }
-                pending_bootstrap = Some(candidates);
-                addresses
-            } else {
-                self.settings.bootstrap_ips.clone()
-            };
-            return crate::final_dns::query_doh(
-                &bootstrap_ips,
-                context.deadline,
-                *candidate_limit,
-                async move {
-                    if let Some(mut candidates) = pending_bootstrap {
-                        while let Some(result) = candidates.next().await {
-                            if let Ok(mut addresses) = result
-                                && !addresses.is_empty()
-                            {
-                                addresses
-                                    .truncate(usque_core::config::MAX_DIRECT_DNS_BOOTSTRAP_IPS);
-                                return addresses;
-                            }
+                        Err(error)
+                            if attempt == 0
+                                && (error.permits_retry() || error == DirectDnsError::Timeout) =>
+                        {
+                            continue;
                         }
+                        result => return result,
                     }
-                    Vec::new()
-                },
-                |ip, deadline| {
+                }
+            }
+            // Both address families may be racing. The first handshake to finish
+            // releases the gate so concurrent queries can multiplex immediately.
+            let opening = StdMutex::new(opening);
+            return self
+                .final_candidates(context, epoch, |ip, context| {
                     let query = query.clone();
+                    let opening = &opening;
                     async move {
                         let mut visited = Vec::new();
-                        let context = DirectDnsQueryContext {
-                            deadline,
-                            ..context
-                        };
-                        let result = match self.pool {
+                        match self.pool {
                             ResolverPool::Doh(_) => {
-                                self.query_doh(query, context, epoch, &mut visited, None, Some(ip))
-                                    .await
+                                let reservation = self
+                                    .acquire_doh(context, epoch, &mut visited, None, Some(ip))
+                                    .await?;
+                                opening.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                self.exchange_doh(query, context, reservation).await
                             }
                             ResolverPool::Dot(_) => {
                                 self.query_dot(&query, context, &mut visited, None, Some(ip))
                                     .await
                             }
-                        };
-                        self.ensure_current(context)
-                            .map_err(|error| error.to_string())?;
-                        if epoch.is_cancelled() {
-                            return Err(DirectDnsError::NetworkChanged.to_string());
                         }
-                        result.map_err(|failure| failure.error.to_string())
                     }
-                },
-            )
-            .await
-            .map_err(|code| match code.as_str() {
-                "DNS query timed out" | "DNS candidate timed out" | "timeout" => {
-                    DirectDnsError::Timeout
-                }
-                "tls_failed" => DirectDnsError::TlsFailed,
-                "alpn_mismatch" => DirectDnsError::AlpnMismatch,
-                "cancelled" => DirectDnsError::Cancelled,
-                "network_changed" => DirectDnsError::NetworkChanged,
-                "busy" => DirectDnsError::Busy,
-                "invalid_response" => DirectDnsError::InvalidResponse,
-                "http_rejected" => DirectDnsError::HttpRejected,
-                "invalid_content_type" => DirectDnsError::InvalidContentType,
-                "response_too_large" => DirectDnsError::ResponseTooLarge,
-                "connect_failed" => DirectDnsError::ConnectFailed,
-                _ => DirectDnsError::QueryFailed,
-            });
+                })
+                .await;
         }
         let mut visited = Vec::with_capacity(2);
         let mut excluded = None;
@@ -1153,6 +1492,65 @@ impl EncryptedResolver {
         Ok(tls)
     }
 
+    fn has_usable_doh(&self) -> bool {
+        let ResolverPool::Doh(slots) = &self.pool else {
+            return false;
+        };
+        let generation = self.connection_generation();
+        slots.iter().any(|slot| {
+            slot.try_lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|connection| !connection.obsolete(generation))
+            })
+        })
+    }
+
+    fn try_pooled_doh(
+        &self,
+        context: DirectDnsQueryContext,
+        excluded: Option<IpAddr>,
+    ) -> Result<Option<DohReservation>, DirectDnsError> {
+        let ResolverPool::Doh(slots) = &self.pool else {
+            return Ok(None);
+        };
+        let generation = self.connection_generation();
+        // A cold race can leave the slower peer in the first slot with
+        // a completed handshake but no successful DNS response.
+        for confirmed in [true, false] {
+            for slot in slots.iter() {
+                if let Ok(slot) = slot.try_lock()
+                    && let Some(connection) = slot.as_ref()
+                    && Some(connection.endpoint.ip()) != excluded
+                    && connection.confirmed.load(Ordering::Acquire) == confirmed
+                    && !connection.obsolete(generation)
+                    && let Some(reservation) = self.reserve_doh(context, connection)?
+                {
+                    return Ok(Some(reservation));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // The caller holds the slot lock while checking age and request limits.
+    fn reserve_doh(
+        &self,
+        context: DirectDnsQueryContext,
+        connection: &Arc<DohConnection>,
+    ) -> Result<Option<DohReservation>, DirectDnsError> {
+        let Ok(permit) = connection.permits.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        self.ensure_connection_current(context, connection.generation)?;
+        connection.queries.fetch_add(1, Ordering::AcqRel);
+        connection.active.fetch_add(1, Ordering::AcqRel);
+        Ok(Some(DohReservation {
+            connection: Arc::clone(connection),
+            permit: Some(permit),
+            changed: Arc::clone(&self.changed),
+        }))
+    }
+
     async fn acquire_doh(
         &self,
         context: DirectDnsQueryContext,
@@ -1180,30 +1578,13 @@ impl EncryptedResolver {
                             && Some(connection.endpoint.ip()) != excluded
                             && (visited.len() < 2 || visited.contains(&connection.endpoint.ip()));
                         let active = connection.active.load(Ordering::Acquire);
-                        let obsolete = connection.generation != generation
-                            || connection.closed.load(Ordering::Acquire)
-                            || connection.cancellation.is_cancelled()
-                            || connection.queries.load(Ordering::Acquire)
-                                >= MAX_QUERIES_PER_CONNECTION
-                            || Instant::now().duration_since(
-                                *connection
-                                    .last_used
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner()),
-                            ) >= IDLE_TIMEOUT;
+                        let obsolete = connection.obsolete(generation);
                         if !obsolete
                             && endpoint_ok
-                            && let Ok(permit) = connection.permits.clone().try_acquire_owned()
+                            && let Some(reservation) = self.reserve_doh(context, connection)?
                         {
-                            self.ensure_connection_current(context, connection.generation)?;
-                            connection.queries.fetch_add(1, Ordering::AcqRel);
-                            connection.active.fetch_add(1, Ordering::AcqRel);
                             remember_bootstrap(visited, connection.endpoint.ip());
-                            return Ok(DohReservation {
-                                connection: Arc::clone(connection),
-                                permit: Some(permit),
-                                changed: Arc::clone(&self.changed),
-                            });
+                            return Ok(reservation);
                         }
                         if active != 0
                             || !obsolete && (endpoint_ok || preferred.is_some() && !replace_idle)
@@ -1243,6 +1624,7 @@ impl EncryptedResolver {
                         active: AtomicUsize::new(0),
                         last_used: StdMutex::new(Instant::now()),
                         closed,
+                        confirmed: AtomicBool::new(false),
                         cancellation,
                         _driver: AbortOnDropHandle::new(driver),
                     }));
@@ -1269,10 +1651,19 @@ impl EncryptedResolver {
         visited: &mut Vec<IpAddr>,
         excluded: Option<IpAddr>,
         preferred: Option<IpAddr>,
-    ) -> Result<Bytes, QueryFailure> {
+    ) -> Result<EncryptedAnswer, QueryFailure> {
         let reservation = self
             .acquire_doh(context, epoch, visited, excluded, preferred)
             .await?;
+        self.exchange_doh(query, context, reservation).await
+    }
+
+    async fn exchange_doh(
+        &self,
+        query: Bytes,
+        context: DirectDnsQueryContext,
+        reservation: DohReservation,
+    ) -> Result<EncryptedAnswer, QueryFailure> {
         let endpoint = reservation.connection.endpoint;
         let request_deadline = context.deadline.min(Instant::now() + REQUEST_TIMEOUT);
         let request = async {
@@ -1322,6 +1713,10 @@ impl EncryptedResolver {
                 return Err(DirectDnsError::HttpRejected);
             }
             validate_doh_headers(response.headers())?;
+            let freshness = self
+                .bootstrap_gate
+                .get()
+                .and_then(|_| DohFreshness::from_headers(response.headers()));
             let mut body = response.into_body();
             #[cfg(any(test, feature = "fault-injection"))]
             if self
@@ -1351,8 +1746,15 @@ impl EncryptedResolver {
                 }
             }
             self.ensure_connection_current(context, reservation.connection.generation)?;
+            reservation
+                .connection
+                .confirmed
+                .store(true, Ordering::Release);
             stream.complete = true;
-            Ok(bytes.freeze())
+            Ok(EncryptedAnswer {
+                wire: bytes.freeze(),
+                freshness,
+            })
         };
         timeout_at(request_deadline, request)
             .await
@@ -1371,7 +1773,7 @@ impl EncryptedResolver {
         visited: &mut Vec<IpAddr>,
         excluded: Option<IpAddr>,
         preferred: Option<IpAddr>,
-    ) -> Result<Bytes, QueryFailure> {
+    ) -> Result<EncryptedAnswer, QueryFailure> {
         let _active = self
             .dot_permits
             .clone()
@@ -1471,10 +1873,15 @@ impl EncryptedResolver {
                         }
                     }
                     self.changed.notify_waiters();
-                    return result.map_err(|error| QueryFailure {
-                        error,
-                        endpoint: Some(endpoint),
-                    });
+                    return result
+                        .map(|wire| EncryptedAnswer {
+                            wire,
+                            freshness: None,
+                        })
+                        .map_err(|error| QueryFailure {
+                            error,
+                            endpoint: Some(endpoint),
+                        });
                 }
             }
             notified.await;

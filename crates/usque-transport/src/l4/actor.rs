@@ -258,6 +258,7 @@ impl L4Actor {
                 match h3.send_request(conn, &headers, false) {
                     Ok(id) => {
                         self.progressed = true;
+                        flow.lock().submitted_at = Some(Instant::now());
                         flow.stream_id.store(id, Ordering::Release);
                         self.flows.insert(id, flow);
                         self.round_robin.push_back(id);

@@ -15,6 +15,9 @@ use crate::h2::TransportError;
 use crate::port_allocator::next_udp_port;
 use crate::socket::SocketProtector;
 
+mod gateway_cache;
+pub(crate) use gateway_cache::GatewayCache;
+
 const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_PORT: u16 = 53;
 const MAX_DNS_PACKET: usize = 4096;
@@ -405,11 +408,7 @@ impl Resolver {
         let transaction_id = NEXT_DNS_ID.fetch_add(1, Ordering::Relaxed);
         let query = encode_query(transaction_id, name, query_type)?;
         if let Some(doh) = &self.final_doh {
-            let response = doh
-                .query(&query, deadline)
-                .await
-                .map_err(|error| TransportError::Dns(error.to_string()))?;
-            return self.decode_routed(&query, &response, query_type);
+            return self.query_doh(doh, name, query, query_type, deadline).await;
         }
         let query_server = |server, transport, deadline| {
             let query = &query;

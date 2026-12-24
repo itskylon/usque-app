@@ -21,6 +21,7 @@ use tokio::time::timeout;
 use super::*;
 use crate::network_quality::NetworkQualitySampler;
 
+mod gateway_cache;
 mod warp_recovery;
 
 #[tokio::test]
@@ -427,6 +428,8 @@ impl SocketProtector for SpyProtector {
 #[derive(Clone, Copy, Debug)]
 enum Behavior {
     Echo,
+    Answer(fn(&[u8]) -> Vec<u8>),
+    CacheHeaders(u32, &'static str),
     Delay(Duration),
     Non200,
     Redirect,
@@ -583,6 +586,9 @@ async fn serve_doh_path<S>(
                     };
                     let mut headers = http::Response::builder().status(status)
                         .header(http::header::CONTENT_TYPE, content_type);
+                    if let Behavior::CacheHeaders(age, policy) = behavior {
+                        headers = headers.header(http::header::AGE, age).header(http::header::CACHE_CONTROL, policy);
+                    }
                     if matches!(behavior, Behavior::Redirect) { headers = headers.header(http::header::LOCATION, "https://unconfigured.test/dns-query"); }
                     if matches!(behavior, Behavior::DeclaredOversized) { headers = headers.header(http::header::CONTENT_LENGTH, MAX_DNS_MESSAGE + 1); }
                     let Ok(mut output) = response.send_response(headers.body(()).unwrap(), false) else { return; };
@@ -639,6 +645,9 @@ fn test_query(id: u16) -> Bytes {
 }
 
 fn test_response(query: &[u8], behavior: Behavior) -> Vec<u8> {
+    if let Behavior::Answer(answer) = behavior {
+        return answer(query);
+    }
     let mut response = query.to_vec();
     response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
     if matches!(

@@ -14,9 +14,38 @@ import Foundation
 
 // Always create the engine here. The write tests cannot target an existing socket.
 @main @MainActor struct Integration {
+    static func checkL4Timings() throws {
+        let session = Wire().setting(1, 5).setting(19, 2)
+        let legacy = Wire().setting(21, 54000)
+        precondition(Session(raw: session.setting(20, legacy)).l4Timings == nil)
+        let empty = Session(raw: session.setting(20, legacy.setting(24, Wire())))
+        precondition(empty.l4Timings != nil && empty.l4Timings?.connect == nil)
+        let dns = Wire().setting(1, 2).setting(2, 12345).setting(3, 456).setting(4, 12345).setting(5, 12801)
+        let queue = Wire().setting(1, 1) // zero microseconds is a valid measurement
+        let connect = Wire().setting(1, 1).setting(2, 72000).setting(3, 72000).setting(4, 72000).setting(5, 72000)
+        let timings = Wire().setting(1, dns).setting(2, queue).setting(3, connect)
+        let snapshot = session.setting(20, legacy.setting(24, timings))
+        guard let current = Session(raw: try Wire(data: snapshot.data)).l4Timings,
+              let resolved = current.dns else { throw EngineError.invalidResponse }
+        precondition(resolved.samples == 2 && resolved.firstUS == 12345 && resolved.latestUS == 456)
+        precondition(resolved.maxUS == 12345 && resolved.averageUS == 6400.5)
+        precondition(current.queue?.averageUS == 0 && current.connect?.latestUS == 72000)
+        let partial = snapshot.setting(1, 6).setting(20, legacy.setting(24, timings.removing(1).setting(2, Wire())))
+        guard let limited = Session(raw: partial).l4Timings else { throw EngineError.invalidResponse }
+        precondition(limited.dns == nil && limited.queue == nil && limited.connect?.samples == 1)
+        precondition(Session(raw: snapshot.setting(19, 1)).l4Timings == nil)
+        precondition(Session(raw: snapshot.setting(1, 7)).l4Timings == nil)
+        print("PASS L4 timing stages, fractional means, empty samples, legacy engines and stale sessions")
+    }
+
     static func main() async throws {
+        try checkL4Timings()
         let stats = Wire().setting(4, 512).setting(5, 1536)
         let snapshot = Wire().setting(1, 5).setting(6, stats)
+        precondition(Session(raw: snapshot).tunnelMode == nil)
+        precondition(Session(raw: snapshot.setting(19, 1)).tunnelMode == .connectIP)
+        precondition(Session(raw: snapshot.setting(19, 2)).transportLabel == "L4 / H3")
+        precondition(Session(raw: snapshot.setting(19, 2).setting(1, 1)).tunnelMode == nil)
         precondition(Session(raw: snapshot).menuRate == "↓ 1.5 KB/s  ↑ 512 B/s")
         let idle = Session(raw: snapshot.setting(1, 6).setting(6, Wire()))
         precondition(idle.menuRate == "↓ 0 B/s  ↑ 0 B/s")
@@ -127,6 +156,7 @@ import Foundation
         store.deleteAccount(id: active, name: store.current.string(2))
         precondition(!store.busy)
         print("PASS account deletion, stale confirmation, active and last account guards")
+        try await checkTunnelModes(store)
         let keep = store.value(.httpPort)
         for (key, value) in [(Setting.socksPort, 1088),(.transport,2),(.family,4),(.mtu,1400),(.http,1),(.socks,1)] {
             store.save(key, value)
@@ -161,6 +191,56 @@ import Foundation
         guard observer.ready, isIdle(observer.session), host.starts == 2 else { throw EngineError.unavailable }
         try await observer.stop()
         print("PASS engine handover without connecting")
+    }
+
+    static func checkTunnelModes(_ store: Store) async throws {
+        let caps = store.caps
+        let catalog = store.catalog
+        let tun = try Setting.tun.edit(store.profile, to: 1)
+        store.catalog = catalog.setting(4, tun)
+        store.caps = caps.setting(27, 0)
+        precondition(!store.supportsL4)
+        store.caps = caps.setting(27, 1)
+        precondition(store.supportsL4)
+        store.catalog = catalog
+        store.caps = caps.setting(26, 0)
+        store.save(.dataPlane, 2)
+        precondition(!store.busy && !store.canEditMode)
+        store.caps = caps
+        if store.enabled(.tun) {
+            store.save(.socks, 1)
+            try await wait(store)
+            store.save(.kill, 0)
+            try await wait(store)
+            store.save(.tun, 0)
+            try await wait(store)
+        }
+        for (key, value) in [(Setting.socksPort, 1088), (.httpPort, 1089), (.socks, 1), (.http, 1)] {
+            store.save(key, value)
+            try await wait(store)
+            precondition(store.value(key) == value)
+        }
+        precondition(store.canEditMode && store.tunnelMode == .connectIP)
+        let proxy = store.profile.message(13)?.data
+        for transport in [1, 3] {
+            store.save(.transport, transport)
+            try await wait(store)
+            for mode in [TunnelMode.l4, .connectIP] {
+                store.save(.dataPlane, mode.rawValue)
+                try await wait(store)
+                precondition(store.tunnelMode == mode && store.current.int(19) == mode.rawValue)
+                precondition(store.value(.transport) == transport && store.profile.message(13)?.data == proxy)
+                precondition(store.session.tunnelMode == nil)
+                if mode == .l4 {
+                    store.save(.transport, 2)
+                    precondition(!store.busy)
+                    store.caps = caps.setting(26, 0)
+                    precondition(store.canEditMode) // An older engine must still allow returning to CONNECT-IP.
+                }
+                store.caps = caps
+            }
+        }
+        print("PASS CONNECT-IP / L4 round trips, capabilities, transport and listener preservation")
     }
 
     static func wait(_ store: Store) async throws {

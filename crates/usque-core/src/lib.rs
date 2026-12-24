@@ -62,7 +62,7 @@ pub use identity::{
 };
 pub use l4::{
     L4PerformanceSnapshot, L4QueueSnapshot, L4ReceiveInterval, L4ReceiveSnapshot, L4Snapshot,
-    L4WaitSnapshot, NativeBuildInfo,
+    L4StageTiming, L4Timings, L4WaitSnapshot, NativeBuildInfo,
 };
 pub use reconfigure::{ReconfigureClass, classify_reconfigure};
 pub use registration::{

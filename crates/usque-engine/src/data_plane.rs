@@ -47,6 +47,21 @@ pub(crate) fn snapshot_to_proto(value: &L4Snapshot) -> v1::L4Snapshot {
         connect_latency_us: value.connect_latency_us,
         unsupported_packets: value.unsupported_packets,
         performance: value.performance.as_ref().map(performance_to_proto),
+        timings: value.timings.as_ref().map(|timings| v1::L4Timings {
+            dns: timings.dns.as_ref().map(stage_to_proto),
+            queue: timings.queue.as_ref().map(stage_to_proto),
+            connect: timings.connect.as_ref().map(stage_to_proto),
+        }),
+    }
+}
+
+fn stage_to_proto(value: &usque_core::L4StageTiming) -> v1::L4StageTiming {
+    v1::L4StageTiming {
+        samples: value.samples,
+        first_us: value.first_us,
+        last_us: value.last_us,
+        max_us: value.max_us,
+        total_us: value.total_us,
     }
 }
 
@@ -149,6 +164,37 @@ fn queue_to_proto(value: &usque_core::L4QueueSnapshot) -> v1::L4QueueSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn l4_stage_timings_preserve_unknowns_and_export_samples() {
+        let mut snapshot = L4Snapshot::default();
+        assert!(snapshot_to_proto(&snapshot).timings.is_none());
+        let old = serde_json::to_value(&snapshot).unwrap();
+        assert!(old.get("timings").is_none());
+        assert!(
+            serde_json::from_value::<L4Snapshot>(old)
+                .unwrap()
+                .timings
+                .is_none()
+        );
+        let mut stage = usque_core::L4StageTiming::default();
+        for micros in [0, 71, 32] {
+            stage.observe(std::time::Duration::from_micros(micros));
+        }
+        snapshot.timings = Some(usque_core::L4Timings {
+            dns: Some(stage),
+            ..Default::default()
+        });
+        let timings = snapshot_to_proto(&snapshot).timings.unwrap();
+        assert!(timings.queue.is_none());
+        assert!(timings.connect.is_none());
+        let dns = timings.dns.unwrap();
+        assert_eq!(dns.samples, 3);
+        assert_eq!(dns.first_us, 0);
+        assert_eq!(dns.last_us, 32);
+        assert_eq!(dns.max_us, 71);
+        assert_eq!(dns.total_us, 103);
+    }
+
     #[test]
     fn performance_is_additive_and_missing_observations_remain_unknown() {
         let mut legacy = L4Snapshot::default();

@@ -1791,6 +1791,50 @@ fn response_hints_filtered(
     }
 }
 
+/// For already validated, single-question A/AAAA responses consumed locally.
+/// Take the shortest lifetime across the whole chain, including aliases.
+pub(crate) fn address_cache_ttl(packet: &[u8], positive: bool) -> Option<u32> {
+    if read_u16(packet, 2).ok()? & 0x020f != 0 || read_u16(packet, 4).ok()? != 1 {
+        return None; // truncated or non-NOERROR (including NXDOMAIN)
+    }
+    let valid_ttl = |offset| {
+        read_u32(packet, offset)
+            .ok()
+            .filter(|ttl| *ttl <= i32::MAX as u32)
+    };
+    let mut offset = skip_dns_name(packet, 12).ok()? + 4;
+    let mut ttl = u32::MAX;
+    for _ in 0..read_u16(packet, 6).ok()? {
+        let header = skip_dns_name(packet, offset).ok()?;
+        ttl = ttl.min(valid_ttl(header + 4)?);
+        offset = header + 10 + usize::from(read_u16(packet, header + 8).ok()?);
+    }
+    if !positive {
+        // An absent family is cacheable only with an IN SOA. Its lifetime
+        // cannot exceed either the SOA record TTL or its MINIMUM field.
+        let mut found = false;
+        for _ in 0..read_u16(packet, 8).ok()? {
+            let header = skip_dns_name(packet, offset).ok()?;
+            let data = header + 10;
+            offset = data + usize::from(read_u16(packet, header + 8).ok()?);
+            if read_u16(packet, header).ok()? != 6 || read_u16(packet, header + 2).ok()? != 1 {
+                continue;
+            }
+            let (_, rname) = read_name(packet, data).ok()?;
+            let (_, fields) = read_name(packet, rname).ok()?;
+            if fields + 20 != offset {
+                return None;
+            }
+            ttl = ttl.min(valid_ttl(header + 4)?).min(valid_ttl(fields + 16)?);
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+    }
+    (ttl > 0 && ttl != u32::MAX).then_some(ttl)
+}
+
 fn skip_resource_record(packet: &[u8], offset: usize) -> Result<usize, String> {
     let next = skip_dns_name(packet, offset)?;
     if next + 10 > packet.len() {

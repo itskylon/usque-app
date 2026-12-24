@@ -27,6 +27,42 @@ pub struct L4Snapshot {
     pub unsupported_packets: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub performance: Option<L4PerformanceSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<L4Timings>,
+}
+
+/// Independent stage aggregates for successful business operations only.
+/// A missing stage has not been observed, which is distinct from a zero duration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L4Timings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<L4StageTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<L4StageTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<L4StageTiming>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L4StageTiming {
+    pub samples: u64,
+    pub first_us: u64,
+    pub last_us: u64,
+    pub max_us: u64,
+    pub total_us: u64,
+}
+
+impl L4StageTiming {
+    pub fn observe(&mut self, duration: std::time::Duration) {
+        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        if self.samples == 0 {
+            self.first_us = micros;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.last_us = micros;
+        self.max_us = self.max_us.max(micros);
+        self.total_us = self.total_us.saturating_add(micros);
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

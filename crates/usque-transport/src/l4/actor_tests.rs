@@ -109,6 +109,14 @@ impl Peer {
         &mut self,
         authority: &str,
     ) -> (Arc<Flow>, oneshot::Receiver<Result<TcpStream, DialError>>) {
+        self.open_at(authority, Instant::now())
+    }
+
+    fn open_at(
+        &mut self,
+        authority: &str,
+        requested_at: Instant,
+    ) -> (Arc<Flow>, oneshot::Receiver<Result<TcpStream, DialError>>) {
         let (reply, response) = oneshot::channel();
         let target = if authority == "v6" {
             TcpTarget::address("[2001:db8::1]:443".parse().unwrap())
@@ -117,7 +125,7 @@ impl Peer {
         };
         let flow = Arc::new(Flow {
             session_generation: 1,
-            state: Mutex::new(FlowState::default()),
+            state: Mutex::new(FlowState::new(Some(requested_at))),
             target,
             deadline: Instant::now() + Duration::from_secs(10),
             cancellation: CancellationToken::new(),
@@ -175,6 +183,29 @@ impl Peer {
             )
             .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn l4_stage_timings_separate_queue_from_successful_h3_confirmation() {
+    let mut peer = Peer::new();
+    assert_eq!(
+        peer.actor.budget.metrics.snapshot().timings,
+        Some(Default::default())
+    );
+    let (_, response) = peer.open_at("timed.test", Instant::now() - Duration::from_millis(13));
+    let id = peer.request();
+    tokio::time::advance(Duration::from_millis(37)).await;
+    peer.respond(id, b"200");
+    peer.pump();
+    let _stream = response.await.unwrap().unwrap();
+    let snapshot = peer.actor.budget.metrics.snapshot();
+    assert_eq!(snapshot.connect_latency_us, 37_000);
+    let stages = snapshot.timings.unwrap();
+    let queue = stages.queue.unwrap();
+    let connect = stages.connect.unwrap();
+    assert_eq!((queue.samples, queue.first_us), (1, 13_000));
+    assert_eq!((connect.samples, connect.first_us), (1, 37_000));
+    assert!(stages.dns.is_none());
 }
 
 #[tokio::test]

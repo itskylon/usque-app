@@ -52,6 +52,15 @@ impl Drop for CancelRequest {
 
 #[async_trait]
 impl TcpDialer for L4Client {
+    fn record_dns_duration(&self, elapsed: Duration) {
+        self.metrics.update(|m| {
+            m.timings
+                .get_or_insert_default()
+                .dns
+                .get_or_insert_default()
+                .observe(elapsed);
+        });
+    }
     fn session_generation(&self) -> Option<u64> {
         Some(self.epoch.load(Ordering::Acquire))
     }
@@ -82,6 +91,7 @@ impl TcpDialer for L4Client {
             };
             let (reply, response) = oneshot::channel();
             let request = OpenRequest {
+                requested_at: Instant::now(),
                 target: target.clone(),
                 deadline,
                 cancellation: child,
@@ -520,7 +530,9 @@ impl Supervisor {
                     let session = &sessions[index];
                     let flow = Arc::new(Flow {
                         session_generation: self.epoch.load(Ordering::Acquire),
-                        state: Mutex::new(FlowState::default()),
+                        state: Mutex::new(FlowState::new(
+                            (request.class == FlowClass::Business).then_some(request.requested_at),
+                        )),
                         target: request.target,
                         deadline: request.deadline,
                         cancellation: request.cancellation,

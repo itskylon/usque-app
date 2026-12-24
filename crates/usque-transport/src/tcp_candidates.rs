@@ -215,6 +215,10 @@ pub(crate) async fn connect_candidates_with_address_for_class(
     cancellation: &CancellationToken,
     class: FlowClass,
 ) -> Result<(TcpStream, SocketAddr), CandidateDialError> {
+    // Pre-resolved addresses and IP literals have no observable DNS step.
+    let mut dns_started = (class == FlowClass::Business
+        && (resolution.pending_family(true) || resolution.pending_family(false)))
+    .then(Instant::now);
     let mut resolution = Some(resolution);
     let mut candidates = Candidates::default();
     let mut attempts: [Option<Attempt>; 2] = [None, None];
@@ -279,7 +283,12 @@ pub(crate) async fn connect_candidates_with_address_for_class(
         };
         match event {
             Event::Addresses(Some(Ok(addresses))) => {
-                candidates.add(addresses, pending_families(&resolution))
+                candidates.add(addresses, pending_families(&resolution));
+                if !candidates.is_empty()
+                    && let Some(started) = dns_started.take()
+                {
+                    dialer.record_dns_duration(started.elapsed());
+                }
             }
             Event::Addresses(Some(Err(error))) => last_dns = Some(error),
             Event::Addresses(None) => {

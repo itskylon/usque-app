@@ -119,6 +119,7 @@ impl L4Runtime {
                 "physical DNS unavailable for configured direct routes".to_owned(),
             ));
         }
+        let warm_gateway = should_preconnect_gateway(profile, identity.provider.as_ref());
         let ipv4 = identity.assigned_ipv4;
         let ipv6 = identity.assigned_ipv6;
         let counters = Arc::new(TrafficCounters::default());
@@ -134,7 +135,7 @@ impl L4Runtime {
         .await
         .map_err(super::transport_error)?;
         let client = crate::stream_client::StreamClient::l4(client);
-        let runtime = Self::finish(
+        let mut runtime = Self::finish(
             profile,
             client,
             (ipv4, ipv6),
@@ -146,6 +147,32 @@ impl L4Runtime {
             counters,
         )
         .await?;
+        if warm_gateway && let Some(resolver) = runtime.services.resolver.final_doh() {
+            resolver.enable_gateway_reuse();
+            let mut health = runtime.client.health.clone();
+            let stop = runtime.cancellation.clone();
+            runtime.tasks.push(tokio::spawn(async move {
+                let mut warmed = None;
+                loop {
+                    let state = health.borrow_and_update().clone();
+                    if let RuntimeHealth::Connected {
+                        reconnect_count, ..
+                    } = state
+                        && warmed != Some(reconnect_count)
+                    {
+                        warmed = Some(reconnect_count);
+                        // Startup and reconnect readiness never depend on Gateway.
+                        if let Err(error) = resolver.preconnect().await {
+                            tracing::debug!(reason_code = %error, "L4 Gateway preconnect skipped");
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        changed = health.changed() => if changed.is_err() { break; },
+                    }
+                }
+            }));
+        }
         startup_guard.disarm();
         Ok(runtime)
     }
@@ -797,6 +824,25 @@ impl Drop for L4Runtime {
             task.abort();
         }
     }
+}
+
+fn should_preconnect_gateway(
+    profile: &Profile,
+    provider: Option<&usque_core::IdentityProvider>,
+) -> bool {
+    let dns = &profile.warp_dns;
+    matches!(
+        provider,
+        Some(usque_core::IdentityProvider::ZeroTrust { .. })
+    ) && profile.uses_encrypted_warp_dns()
+        && dns.mode == usque_core::WarpDnsMode::Doh
+        && dns.bootstrap_ips.is_empty()
+        && dns.port == 443
+        && dns.doh_path == "/dns-query"
+        && dns
+            .server_name
+            .strip_suffix(".cloudflare-gateway.com")
+            .is_some_and(|id| !id.is_empty() && !id.contains('.'))
 }
 
 fn dns_servers(profile: &Profile) -> Vec<IpAddr> {

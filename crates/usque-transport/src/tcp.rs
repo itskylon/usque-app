@@ -227,6 +227,8 @@ where
 
 #[async_trait]
 pub(crate) trait TcpDialer: Send + Sync {
+    /// First usable answer from actual business DNS queries, excluding IP literals.
+    fn record_dns_duration(&self, _elapsed: std::time::Duration) {}
     fn is_ready(&self) -> bool {
         true
     }

@@ -4,10 +4,18 @@ extension String {
     var orDash: String { isEmpty ? "—" : self }
 }
 
+// usque.v1.DataPlaneMode is independent of the saved CONNECT-IP transport.
+enum TunnelMode: Int {
+    case connectIP = 1, l4 = 2
+    var title: String { self == .l4 ? "L4 TCP" : "CONNECT-IP" }
+}
+
 struct Session {
     let raw: Wire
     var phase: Int { raw.int(1) }
     var connected: Bool { phase == 5 || phase == 6 }
+    var tunnelMode: TunnelMode? { connected ? TunnelMode(rawValue: raw.int(19)) : nil }
+    var transportLabel: String { tunnelMode == .l4 ? "L4 / H3" : raw.string(2).orDash }
     var canStop: Bool { (2...7).contains(phase) }
     var needsNetworkRecovery: Bool {
         phase == 10 && raw.message(8)?.string(1) == EngineError.recoveryCode
@@ -35,7 +43,7 @@ struct Session {
 enum Setting: String {
     case tun = "frontends.tunnel", socks = "frontends.socks5", http = "frontends.http"
     case system = "proxy.system_proxy", chain = "chain_exit", kill = "kill_switch"
-    case transport, family = "ip_policy", mtu, auto = "auto_connect"
+    case dataPlane = "data_plane", transport, family = "ip_policy", mtu, auto = "auto_connect"
     case socksPort = "proxy.socks5_listeners", httpPort = "proxy.http_listeners"
 
     var keys: (Int,Int) {
@@ -46,6 +54,7 @@ enum Setting: String {
         case .system: return (13,3)
         case .chain: return (22,1)
         case .kill: return (0,11)
+        case .dataPlane: return (0,19)
         case .transport: return (0,4)
         case .family: return (0,6)
         case .mtu: return (0,7)
@@ -122,6 +131,15 @@ enum Setting: String {
     var profile: Wire { catalog.message(4) ?? current }
     var ready: Bool { engine != nil && session.phase != 0 && !accountID.isEmpty }
     var editable: Bool { ready && !busy && caps.int(25) == 1 }
+    var tunnelMode: TunnelMode { TunnelMode(rawValue: value(.dataPlane)) ?? .connectIP }
+    var supportsL4: Bool {
+        // Proxy-only sessions do not require the privileged macOS TUN helper.
+        caps.int(26) == 1 && caps.int(28) == 1 && (!enabled(.tun) || caps.int(27) == 1)
+    }
+    var canEditMode: Bool {
+        editable && (session.connected || session.phase == 1 || session.phase == 10)
+            && (supportsL4 || tunnelMode == .l4)
+    }
     var checking: Bool { (1...3).contains(diagnostic.int(2)) }
     var actionTitle: String {
         if starting { return L("启动中") }
@@ -300,6 +318,12 @@ enum Setting: String {
 
     func save(_ key: Setting, _ value: Int) {
         guard editable, self.value(key) != value else { return }
+        if key == .dataPlane {
+            guard let mode = TunnelMode(rawValue: value), canEditMode, mode != tunnelMode,
+                  mode != .l4 || supportsL4 else { return }
+        }
+        if key == .transport && tunnelMode == .l4 { return }
+        if key == .tun && value == 1 && tunnelMode == .l4 && caps.int(27) != 1 { return }
         update { active in
             var fields = [key.rawValue]
             var next = try key.edit(active, to: value)
@@ -342,7 +366,9 @@ enum Setting: String {
             if result.has(10) && result.int(10) == 0 { message(L("设置未保存，请刷新后重试。"), error: true); return }
             switch result.int(7) {
             case 1, 3: break
-            case 2: message(L("设置已保存，正在应用。"))
+            case 2:
+                // The tunnel selector reports the live mode while the engine reconnects.
+                if !fields.contains(Setting.dataPlane.rawValue) { message(L("设置已保存，正在应用。")) }
             case 4: message(L("已保存，重新连接后生效。"))
             default: message(L("未确认新设置已生效，请检查运行状态。"), error: true)
             }

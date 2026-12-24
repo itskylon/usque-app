@@ -692,6 +692,22 @@ message L4Snapshot {
   uint64 connect_latency_us = 21;
   uint64 unsupported_packets = 22;
   L4PerformanceSnapshot performance = 23;
+  L4Timings timings = 24;
+}
+
+// Each stage is independently sampled. Absent means unobserved.
+message L4Timings {
+  L4StageTiming dns = 1;
+  L4StageTiming queue = 2;
+  L4StageTiming connect = 3;
+}
+
+message L4StageTiming {
+  uint64 samples = 1;
+  uint64 first_us = 2;
+  uint64 last_us = 3;
+  uint64 max_us = 4;
+  uint64 total_us = 5;
 }
 
 message L4PerformanceSnapshot {

@@ -247,7 +247,7 @@ struct Overview: View {
                                busy: store.busy || store.starting || state.phase == 8, actionTitle: store.actionTitle,
                                location: AppLanguage.current.locale.localizedString(forRegionCode: state.geo.string(2)) ?? state.geo.string(3).orDash,
                                country: state.geo.string(2),
-                               transport: state.raw.string(2).orDash, family: state.raw.string(3).orDash,
+                               transport: state.transportLabel, family: state.raw.string(3).orDash,
                                duration: state.duration, protection: state.protection,
                                showPath: { store.showTraffic() }) { store.toggle() }
                 TrafficCard(samples: store.samples, connected: state.connected) { store.showTraffic() }
@@ -263,7 +263,7 @@ struct Overview: View {
             HStack(alignment: .top, spacing: 14) {
                 Foldout(title: L("快捷控制"), icon: "switch.2",
                         summary: L("系统代理") + " " + onOff(4) + "  ·  TUN " + onOff(1)) {
-                    let vpn = store.caps.int(1) == 1
+                    let vpn = store.caps.int(1) == 1 && (store.tunnelMode != .l4 || store.caps.int(27) == 1)
                     Feature(store: store, key: .tun, name: L("虚拟网卡"), icon: "network",
                             hint: vpn ? L("通过 TUN 接管应用流量") : L("需要可用的 macOS 后台服务"), available: vpn)
                     Divider()
@@ -279,6 +279,10 @@ struct Overview: View {
                 Foldout(title: L("连接详情"), icon: "slider.horizontal.3",
                         summary: "SOCKS5   " + (state.active(2) ? state.frontend(2)?.strings(3).first ?? "—" : L("未监听"))) {
                     Line(L("出口 IP"), "globe") { CopyAddress(text: state.address) }
+                    Divider()
+                    Line(L("隧道模式"), "point.3.connected.trianglepath.dotted") {
+                        Text(verbatim: state.tunnelMode?.title ?? "—")
+                    }
                     Divider()
                     ForEach([3,2], id: \.self) { kind in
                         Line(kind == 3 ? "HTTP" : "SOCKS5", kind == 3 ? "server.rack" : "cable.connector",
