@@ -328,6 +328,19 @@ impl InternalNetwork {
             packet_channel: None,
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn for_warp_share(
+        mut self,
+        policy: Arc<crate::geo_direct::GeoDirectPolicy>,
+    ) -> Option<Self> {
+        // Both WARP constructors use Remote. Refuse a missing Gateway resolver
+        // rather than falling through to the ordinary UDP DNS transport.
+        let resolver = self.resolver.take()?;
+        resolver.final_doh()?;
+        self.resolver = Some(resolver.with_routing(policy));
+        Some(self)
+    }
+
     pub(crate) fn health(&self) -> watch::Receiver<RuntimeHealth> {
         self.health.clone()
     }

@@ -120,6 +120,8 @@ mod macos_socket;
 #[cfg(target_os = "macos")]
 mod macos_system_proxy;
 #[cfg(target_os = "macos")]
+pub use macos_system_proxy::{recover_policy_proxy, serve_policy};
+#[cfg(target_os = "macos")]
 mod macos_tun_io;
 
 #[cfg(target_os = "linux")]
@@ -1258,6 +1260,16 @@ impl ControlService {
             control_request::Payload::EndpointSubscription(request) => {
                 Ok(control_response::Payload::EndpointSubscription(
                     Box::pin(self.endpoint_subscription_command(request)).await?,
+                ))
+            }
+            control_request::Payload::RequestJournal(request) => {
+                let json = usque_transport::request_log::query(
+                    request.after,
+                    &request.close_id,
+                    request.clear,
+                );
+                Ok(control_response::Payload::RequestJournal(
+                    v1::RequestJournalDelta { json },
                 ))
             }
             control_request::Payload::TrafficHistory(request) => {
@@ -6955,9 +6967,7 @@ async fn runtime_capabilities() -> v1::Capabilities {
             .await
             .ok()
             .flatten();
-        capabilities.system_proxy = status
-            .as_ref()
-            .is_some_and(|s| s.system_proxy_supported && !s.system_proxy_recovery_pending);
+        capabilities.system_proxy = status.as_ref().is_some_and(macos_agent::proxy_capability);
         capabilities.vpn = status.as_ref().is_some_and(macos_agent::capability);
         capabilities.l4_tun_tcp = capabilities.vpn;
         capabilities.platform_lockdown = capabilities.vpn;

@@ -1,12 +1,15 @@
 import Cocoa
 import CryptoKit
+#if !USQUE_NATIVE
 import FlutterMacOS
+#endif
 import Foundation
 
 /// Only fixed service actions cross this channel. No shell, path, PF text,
 /// account credential or arbitrary launchd label is accepted from Dart.
 enum AgentMaintenanceBridge {
   private static let root = "/Library/PrivilegedHelperTools/com.usque.agent"
+  #if !USQUE_NATIVE
   private static func matchesBundledService() -> Bool {
     matchesInstalledMacosService(root: URL(fileURLWithPath: root),
       contents: Bundle.main.bundleURL.appendingPathComponent("Contents"))
@@ -54,29 +57,7 @@ enum AgentMaintenanceBridge {
       }
       DispatchQueue.global(qos: .userInitiated).async {
         do {
-          // Capture the user-approved snapshot before displaying authorization.
-          // Only root-private, fully verified copies can subsequently execute.
-          let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
-          let artifacts = ["Helpers/usque-agent-maintenance", "Helpers/usque-agent", "MacOS/usque-engine"]
-          let snapshots = try artifacts.map { relative -> (String, String, String) in
-            let source = contents.appendingPathComponent(relative)
-            guard source.resolvingSymlinksInPath() == source else { throw NSError(domain: "UsqueAgent", code: 3) }
-            let file = try FileHandle(forReadingFrom: source); defer { try? file.close() }
-            var digest = SHA256(); var size = 0
-            while let data = try file.read(upToCount: 65536), !data.isEmpty {
-              size += data.count; guard size <= 512 * 1024 * 1024 else { throw NSError(domain: "UsqueAgent", code: 3) }; digest.update(data: data)
-            }
-            guard size > 0 else { throw NSError(domain: "UsqueAgent", code: 3) }
-            return (source.path, relative, digest.finalize().map { String(format: "%02x", $0) }.joined())
-          }
-          var command = "set -eu; umask 077; task_stage=$(/usr/bin/mktemp -d /private/tmp/usque-maint.XXXXXXXX); trap '/bin/rm -rf -- \"$task_stage\"' EXIT; /bin/mkdir -p \"$task_stage/Contents/Helpers\" \"$task_stage/Contents/MacOS\"; "
-          for (source, relative, digest) in snapshots {
-            let staged = "\"$task_stage/Contents/" + relative + "\""
-            command += "/bin/cp -L -- " + shellQuote(source) + " " + staged + "; /bin/chmod 700 " + staged + "; task_hash=$(/usr/bin/shasum -a 256 " + staged + "); [ \"${task_hash%% *}\" = " + shellQuote(digest) + " ]; "
-          }
-          command += "\"$task_stage/Contents/Helpers/usque-agent-maintenance\" " + shellQuote(operation)
-          let script = "do shell script " + appleQuote(command) + " with administrator privileges"
-          _ = try run("/usr/bin/osascript", ["-e", script], timeout: 180)
+          try perform(operation)
           if operation == "install" || operation == "repair" {
             // Root readiness cannot prove the GUI user can launch the pinned
             // Engine and authenticate. Check that exact path before success.
@@ -93,6 +74,38 @@ enum AgentMaintenanceBridge {
     }
     return true
   }
+  #else
+  static func repair() throws {
+    try perform("repair")
+  }
+  #endif
+
+  private static func perform(_ operation: String) throws {
+    // Capture the user-approved snapshot before displaying authorization.
+    // Only root-private, fully verified copies can subsequently execute.
+    let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+    let artifacts = ["Helpers/usque-agent-maintenance", "Helpers/usque-agent", "MacOS/usque-engine"]
+    let snapshots = try artifacts.map { relative -> (String, String, String) in
+      let source = contents.appendingPathComponent(relative)
+      guard source.resolvingSymlinksInPath() == source else { throw NSError(domain: "UsqueAgent", code: 3) }
+      let file = try FileHandle(forReadingFrom: source); defer { try? file.close() }
+      var digest = SHA256(); var size = 0
+      while let data = try file.read(upToCount: 65536), !data.isEmpty {
+        size += data.count; guard size <= 512 * 1024 * 1024 else { throw NSError(domain: "UsqueAgent", code: 3) }; digest.update(data: data)
+      }
+      guard size > 0 else { throw NSError(domain: "UsqueAgent", code: 3) }
+      return (source.path, relative, digest.finalize().map { String(format: "%02x", $0) }.joined())
+    }
+    var command = "set -eu; umask 077; task_stage=$(/usr/bin/mktemp -d /private/tmp/usque-maint.XXXXXXXX); trap '/bin/rm -rf -- \"$task_stage\"' EXIT; /bin/mkdir -p \"$task_stage/Contents/Helpers\" \"$task_stage/Contents/MacOS\"; "
+    for (source, relative, digest) in snapshots {
+      let staged = "\"$task_stage/Contents/" + relative + "\""
+      command += "/bin/cp -L -- " + shellQuote(source) + " " + staged + "; /bin/chmod 700 " + staged + "; task_hash=$(/usr/bin/shasum -a 256 " + staged + "); [ \"${task_hash%% *}\" = " + shellQuote(digest) + " ]; "
+    }
+    command += "\"$task_stage/Contents/Helpers/usque-agent-maintenance\" " + shellQuote(operation)
+    let script = "do shell script " + appleQuote(command) + " with administrator privileges"
+    _ = try run("/usr/bin/osascript", ["-e", script], timeout: 180)
+  }
+
   private static func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
   private static func appleQuote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
   private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 20) throws -> Data {

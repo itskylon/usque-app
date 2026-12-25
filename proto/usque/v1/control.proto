@@ -1460,6 +1460,14 @@ message NetworkSettingsState {
 
 // History is opt-in on the wire: bulk data never travels with normal
 // connection snapshots, diagnostics or events.
+// Volatile connection metadata, shared JSON delta format with the policy helper.
+message RequestJournalQuery {
+  uint64 after = 1;
+  string close_id = 2;
+  bool clear = 3;
+}
+message RequestJournalDelta { string json = 1; }
+
 message TrafficHistoryRequest {
   string profile_id = 1; // Must still be the current account.
   bool clear = 2; // Confirm in the client before sending.
@@ -1551,6 +1559,7 @@ message ControlRequest {
     EndpointSubscriptionRequest endpoint_subscription = 54;
     TrafficHistoryRequest traffic_history = 55;
     SessionSiteProbeRequest session_site_probe = 56;
+    RequestJournalQuery request_journal = 57;
   }
 }
 
@@ -1615,6 +1624,7 @@ message ControlResponse {
     EndpointSubscriptionResponse endpoint_subscription = 30;
     TrafficHistory traffic_history = 31;
     SessionSiteProbe session_site_probe = 32;
+    RequestJournalDelta request_journal = 33;
   }
 }
 

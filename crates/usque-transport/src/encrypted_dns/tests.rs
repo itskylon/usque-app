@@ -22,6 +22,8 @@ use super::*;
 use crate::network_quality::NetworkQualitySampler;
 
 mod gateway_cache;
+#[cfg(target_os = "macos")]
+pub(crate) use gateway_cache::with_test_gateway;
 mod warp_recovery;
 
 #[tokio::test]

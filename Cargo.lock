@@ -3126,6 +3126,7 @@ dependencies = [
  "usque-ipc",
  "usque-macos-runtime",
  "usque-platform",
+ "usque-policy",
  "usque-transport",
  "uuid",
  "windows-sys 0.61.2",
@@ -3212,6 +3213,33 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "usque-policy"
+version = "0.4.0"
+dependencies = [
+ "base64 0.23.1",
+ "boring",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "libc",
+ "regex",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "usque-platform",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

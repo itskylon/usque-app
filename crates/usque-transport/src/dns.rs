@@ -137,6 +137,25 @@ impl Resolver {
     pub(crate) fn final_doh(&self) -> Option<Arc<crate::encrypted_dns::FinalDohResolver>> {
         self.final_doh.clone()
     }
+    // Disclose the resolution method only, never the configured server or URL.
+    // Policy lookups resolve edge-mode hosts remotely before the TCP dial.
+    pub(crate) fn resolution_label(&self) -> &'static str {
+        match self.mode {
+            ProxyDnsMode::System => "System DNS",
+            ProxyDnsMode::LocalConfigured => "Local DNS",
+            ProxyDnsMode::Remote | ProxyDnsMode::EdgeResolved => {
+                if self.deferred.is_some() {
+                    "Remote DNS"
+                } else if self.final_doh.is_some() {
+                    "Encrypted DNS"
+                } else if self.stream_dns.is_some() {
+                    "TCP DNS"
+                } else {
+                    "Remote DNS"
+                }
+            }
+        }
+    }
     pub(crate) fn servers(&self) -> &[IpAddr] {
         &self.servers
     }

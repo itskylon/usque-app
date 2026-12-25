@@ -82,67 +82,10 @@ impl Context {
         // Drain an older Engine's user-encrypted intent before handing ownership
         // to the root service. No new user-authorized transaction is created.
         self.recover(false).await?;
-        let client = MacAgentClient::connect()
-            .await
-            .map_err(|_| Error::AgentRequired)?;
-        let status = client.status().await.map_err(|_| Error::AgentRequired)?;
-        if status.system_proxy_recovery_pending {
-            client
-                .empty(Operation::RecoverProxy(p::Empty {}))
-                .await
-                .map_err(|_| Error::RecoveryPending)?;
-        }
-        if !status.system_proxy_supported {
-            return Err(Error::AgentRequired);
-        }
-        let lease = Uuid::new_v4();
-        let request = Operation::AcquireProxy(p::MacosProxyListener {
-            lease: lease.to_string(),
-            loopback_ip: listener.ip().to_string(),
-            port: listener.port().into(),
-        });
-        if let Err(error) = client.empty(request).await {
-            if let Some(failure) = error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<AgentFailure>())
-            {
-                return Err(match failure.0 {
-                    p::MacosFailure::Busy | p::MacosFailure::OwnershipConflict => Error::Conflict,
-                    p::MacosFailure::ProxyNoService => Error::NoServices,
-                    p::MacosFailure::Journal | p::MacosFailure::RecoveryIncomplete => {
-                        *self
-                            .pending_lease
-                            .lock()
-                            .map_err(|_| Error::RecoveryPending)? = Some(lease);
-                        Error::RecoveryPending
-                    }
-                    _ => Error::Unavailable,
-                });
-            }
-            *self
-                .pending_lease
-                .lock()
-                .map_err(|_| Error::RecoveryPending)? = Some(lease);
-            self.recover(false).await?;
-            return Err(Error::Unavailable);
-        }
-        Ok(MacSystemProxyGuard { client, lease })
+        acquire_proxy(listener, false, &self.pending_lease).await
     }
     pub(crate) async fn recover(&self, interactive: bool) -> Result<()> {
-        let lease = *self
-            .pending_lease
-            .lock()
-            .map_err(|_| Error::RecoveryPending)?;
-        if let Some(lease) = lease {
-            release_on_new_connection(lease).await?;
-            let mut pending = self
-                .pending_lease
-                .lock()
-                .map_err(|_| Error::RecoveryPending)?;
-            if *pending == Some(lease) {
-                *pending = None;
-            }
-        }
+        drain_pending(&self.pending_lease).await?;
         if !self.path.try_exists().map_err(|_| Error::RecoveryPending)? {
             return Ok(());
         }
@@ -158,6 +101,68 @@ impl Context {
         .map_err(|_| Error::RecoveryPending)?
     }
 }
+
+// Both frontends use the same authenticated Agent protocol, lease token and
+// lost-reply recovery. The policy process never opens a WARP account or key.
+async fn acquire_proxy(
+    listener: SocketAddr,
+    policy_listener: bool,
+    pending_lease: &Mutex<Option<Uuid>>,
+) -> Result<MacSystemProxyGuard> {
+    let client = MacAgentClient::connect()
+        .await
+        .map_err(|_| Error::AgentRequired)?;
+    let status = client.status().await.map_err(|_| Error::AgentRequired)?;
+    if !status.system_proxy_supported || (policy_listener && !status.policy_proxy_supported) {
+        return Err(Error::AgentRequired);
+    }
+    if status.system_proxy_recovery_pending {
+        client
+            .empty(Operation::RecoverProxy(p::Empty {}))
+            .await
+            .map_err(|_| Error::RecoveryPending)?;
+    }
+    let lease = Uuid::new_v4();
+    let request = Operation::AcquireProxy(p::MacosProxyListener {
+        lease: lease.to_string(),
+        loopback_ip: listener.ip().to_string(),
+        port: listener.port().into(),
+        policy_listener,
+    });
+    if let Err(error) = client.empty(request).await {
+        if let Some(failure) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<AgentFailure>())
+        {
+            return Err(match failure.0 {
+                p::MacosFailure::Busy | p::MacosFailure::OwnershipConflict => Error::Conflict,
+                p::MacosFailure::ProxyNoService => Error::NoServices,
+                p::MacosFailure::Journal | p::MacosFailure::RecoveryIncomplete => {
+                    *pending_lease.lock().map_err(|_| Error::RecoveryPending)? = Some(lease);
+                    Error::RecoveryPending
+                }
+                _ => Error::Unavailable,
+            });
+        }
+        *pending_lease.lock().map_err(|_| Error::RecoveryPending)? = Some(lease);
+        drain_pending(pending_lease).await?;
+        return Err(Error::Unavailable);
+    }
+    Ok(MacSystemProxyGuard { client, lease })
+}
+
+async fn drain_pending(pending_lease: &Mutex<Option<Uuid>>) -> Result<()> {
+    let lease = *pending_lease.lock().map_err(|_| Error::RecoveryPending)?;
+    if let Some(lease) = lease {
+        release_on_new_connection(lease).await?;
+        let mut pending = pending_lease.lock().map_err(|_| Error::RecoveryPending)?;
+        if *pending == Some(lease) {
+            *pending = None;
+        }
+    }
+    Ok(())
+}
+
 async fn release_on_new_connection(lease: Uuid) -> Result<()> {
     if let Ok(client) = MacAgentClient::connect().await
         && client.empty(release_request(lease)).await.is_ok()
@@ -196,6 +201,9 @@ impl MacSystemProxyGuard {
         Ok(())
     }
 }
+mod policy;
+pub use policy::{recover_policy_proxy, serve_policy};
+
 struct Transaction {
     path: PathBuf,
     cipher: Arc<dyn ProfileCipher>,

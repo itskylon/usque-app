@@ -2,16 +2,51 @@ import AppKit
 import SwiftUI
 
 enum SectionID: String, CaseIterable {
-    case home = "运行概览", traffic = "网络洞察", accounts = "账号配置", proxy = "代理设置", routing = "分流规则", diagnostics = "网络诊断", preferences = "偏好设置"
+    case home = "运行概览", requests = "实时请求", traffic = "网络洞察"
+    case groups = "策略分组", routing = "分流规则", subscriptions = "订阅管理", nodes = "节点管理", mesh = "设备组网"
+    case accounts = "账号配置", proxy = "代理设置", diagnostics = "网络诊断", preferences = "偏好设置"
+
+    var groupHeading: String? {
+        switch self {
+        case .home: return nil
+        case .groups: return L("代理")
+        case .accounts: return L("系统管理")
+        default: return nil
+        }
+    }
+
     var icon: String {
         switch self {
         case .home: return "square.grid.2x2"
+        case .requests: return "list.bullet.rectangle"
         case .traffic: return "chart.bar.fill"
         case .accounts: return "person.crop.circle"
+        case .subscriptions: return "antenna.radiowaves.left.and.right"
+        case .nodes: return "server.rack"
+        case .groups: return "square.stack.3d.up"
         case .proxy: return "point.3.connected.trianglepath.dotted"
+        case .mesh: return "network"
         case .routing: return "arrow.triangle.branch"
         case .diagnostics: return "waveform.path.ecg"
         case .preferences: return "gearshape"
+        }
+    }
+}
+
+enum OutletTint {
+    static let warp = Color.blue
+    static let node = Color.green
+    static let mesh = Color.orange
+    static let direct = Color.secondary
+    static let failed = Color.red
+
+    static func color(for target: String) -> Color {
+        switch target {
+        case "WARP", "KNGROUP": return warp
+        case "TAILSCALE": return mesh
+        case "REJECT": return failed
+        case "DIRECT", "": return direct
+        default: return node
         }
     }
 }
@@ -27,96 +62,215 @@ private struct SidebarGlass: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+// The breakpoints follow the window, independent of the sidebar's current visibility.
+enum WindowTier: Equatable {
+    case compact, medium, wide
+
+    init(width: CGFloat) {
+        self = width < 800 ? .compact : width < 1100 ? .medium : .wide
+    }
+
+    // Changing the layout keeps the existing controls (including text focus) alive.
+    @MainActor func row<Content: View>(spacing: CGFloat = 8, @ViewBuilder content: () -> Content) -> some View {
+        let layout = self == .compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+                                      : AnyLayout(HStackLayout(spacing: spacing))
+        return layout(content)
+    }
+
+    @MainActor func cards<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let layout = self == .compact ? AnyLayout(VStackLayout(spacing: 14))
+                                      : AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+        return layout(content)
+    }
+}
+
+private struct WindowTierKey: EnvironmentKey {
+    static let defaultValue: WindowTier = .wide
+}
+
+private struct DashboardWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var dashboardWidth: CGFloat {
+        get { self[DashboardWidthKey.self] }
+        set { self[DashboardWidthKey.self] = newValue }
+    }
+
+    var windowTier: WindowTier {
+        get { self[WindowTierKey.self] }
+        set { self[WindowTierKey.self] = newValue }
+    }
+}
+
 struct Shell: View {
     @ObservedObject var store: Store
     @AppStorage(AppLanguage.preference) private var language = AppLanguage.system
     @AppStorage("sidebarVisible") var expanded = true
     @Environment(\.colorScheme) var scheme
+    @State private var drawer = false
+
     var body: some View {
-        HStack(spacing: 0) {
-            if expanded {
-                sidebar.frame(width: 164).background(SidebarGlass())
-                Divider()
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let tier = WindowTier(width: width)
+            let sidebarVisible = tier != .compact && expanded
+            let inset: CGFloat = tier == .wide ? 22 : 14
+            let sidebarWidth = sidebarSize(icons: tier == .medium)
+            let available = width - (sidebarVisible ? sidebarWidth + 1 : 0) - 2 * inset
+            HStack(spacing: 0) {
+                if sidebarVisible {
+                    sidebar(icons: tier == .medium)
+                    Divider()
+                }
+                VStack(spacing: 0) {
+                    header(tier: tier, sidebarVisible: sidebarVisible)
+                    if store.section == .requests {
+                        notices.padding(.horizontal, 14)
+                        RequestsPage(store: store, width: width)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 14) {
+                                notices
+                                page
+                            }
+                            .frame(maxWidth: pageWidth)
+                            .environment(\.dashboardWidth, min(pageWidth, available))
+                            .padding(.horizontal, inset)
+                            .padding(.bottom, 24)
+                            .frame(maxWidth: .infinity)
+                        }.id(store.section)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background {
+                    if store.section == .home || store.section == .preferences {
+                        LinearGradient(colors: scheme == .dark
+                            ? [Color(red: 0.082, green: 0.092, blue: 0.112), Color(white: 0.085)]
+                            : [Color(red: 0.94, green: 0.95, blue: 0.97), Color(white: 0.965)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing)
+                    } else {
+                        scheme == .dark ? Color(red: 0.096, green: 0.102, blue: 0.115) : Color(white: 0.956)
+                    }
+                }
             }
-            VStack(spacing: 0) {
-                header
-                ScrollView {
-                    VStack(spacing: 14) {
-                        if let notice = store.notice {
-                            HStack {
-                                Image(systemName: store.failed ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                                    .foregroundStyle(store.failed ? Color.orange : Color.blue)
-                                Text(notice).frame(maxWidth: .infinity, alignment: .leading)
-                                Button { store.message(nil) } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
-                            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        if store.session.needsNetworkRecovery {
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                                Text(store.recoveryFailed
-                                     ? EngineError.rejected(EngineError.recoveryCode).localizedDescription
-                                     : L("macOS 后台服务尚未确认上次断开后的清理已完成。"))
-                                    .help(EngineError.recoveryCode)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Button(L("恢复网络")) { store.recoverNetwork() }
-                                    .disabled(store.busy || store.starting || store.engine == nil)
-                            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        switch store.section {
-                        case .home: Overview(store: store)
-                        case .traffic: TrafficRoutePage(store: store)
-                        case .accounts: Accounts(store: store)
-                        case .proxy: ProxyPage(store: store)
-                        case .routing: RoutingPage(store: store)
-                        case .preferences: Preferences(store: store)
-                        case .diagnostics: Diagnostics(store: store)
-                        }
-                    }.frame(maxWidth: 1260).padding(.horizontal, 22).padding(.bottom, 24)
-                        .frame(maxWidth: .infinity)
-                }.id(store.section)
+            .overlay(alignment: .leading) {
+                if drawer && tier == .compact {
+                    Color.black.opacity(0.2).onTapGesture { drawer = false }
+                    sidebar(icons: false).shadow(radius: 10)
+                }
             }
-            .background(scheme == .dark ? Color(red: 0.096, green: 0.102, blue: 0.115) : Color(white: 0.956))
+            .onChange(of: tier) { _ in drawer = false }
+            .environment(\.windowTier, tier)
         }
         .id(language)
         .environment(\.locale, AppLanguage.current.locale)
         .ignoresSafeArea()
-        .frame(minWidth: 976, minHeight: 616)
+        .frame(minWidth: 640, minHeight: 480)
     }
 
-    private var sidebar: some View {
+    private var pageWidth: CGFloat {
+        switch store.section {
+        case .home: return 1920
+        case .preferences: return 1450
+        case .accounts, .proxy, .diagnostics: return 940
+        default: return 1260
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let notice = store.notice {
+            HStack {
+                Image(systemName: store.failed ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(store.failed ? Color.orange : Color.blue)
+                Text(notice).frame(maxWidth: .infinity, alignment: .leading)
+                Button { store.message(nil) } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+        }
+        if store.session.needsNetworkRecovery {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(store.recoveryFailed
+                     ? EngineError.rejected(EngineError.recoveryCode).localizedDescription
+                     : L("macOS 后台服务尚未确认上次断开后的清理已完成。"))
+                    .help(EngineError.recoveryCode)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(L("恢复网络")) { store.recoverNetwork() }
+                    .disabled(store.busy || store.starting || store.engine == nil)
+            }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    @ViewBuilder private var page: some View {
+        switch store.section {
+        case .requests: EmptyView() // The dashboard owns its scrolling and detail navigation.
+        case .home: Overview(store: store)
+        case .traffic: TrafficRoutePage(store: store)
+        case .accounts: AccountTabs(store: store)
+        case .subscriptions, .nodes, .groups: PolicyPages(center: store.policies, page: store.section)
+        case .proxy: ProxyPage(store: store)
+        case .routing: RouteTabs(store: store)
+        case .mesh: MeshPage(owned: store.host.ownsProcess)
+        case .preferences: Preferences(store: store)
+        case .diagnostics: Diagnostics(store: store)
+        }
+    }
+
+    private func sidebarSize(icons: Bool) -> CGFloat { icons ? 54 : 182 }
+
+    private func sidebar(icons: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 9) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 38, height: 38)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Usque").font(.system(size: 15, weight: .semibold))
-                    Text("KnWork · 0.4.0").font(.caption).foregroundStyle(.secondary)
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32)
+                if !icons {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Usque").font(.system(size: 15, weight: .semibold))
+                        Text("KnWork · 0.4.0").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-            }.padding(.leading, 3).padding(.bottom, 14)
-            ForEach(SectionID.allCases, id: \.self) { page in
-                if page == .diagnostics {
-                    Text(L("系统管理")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                        .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
+            }.padding(.leading, 2).padding(.bottom, 6)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(SectionID.allCases, id: \.self) { page in
+                        if let heading = page.groupHeading {
+                            if icons {
+                                if page != .home { Divider().padding(.vertical, 6) }
+                            } else {
+                                Text(heading).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                    .padding(.leading, 10).padding(.top, 11).padding(.bottom, 3)
+                            }
+                        }
+                        let selected = page == store.section
+                        Button {
+                            store.section = page
+                            drawer = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: page.icon).frame(width: 20).foregroundStyle(selected ? Color.white : Color.secondary)
+                                if !icons {
+                                    Text(L(page.rawValue)).lineLimit(1).minimumScaleFactor(0.85)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }.padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 33)
+                                .foregroundStyle(selected ? Color.white : .primary)
+                                .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                            .help(L(page.rawValue)).accessibilityLabel(L(page.rawValue))
+                    }
                 }
-                let selected = page == store.section
-                Button { store.section = page } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: page.icon).frame(width: 20).foregroundStyle(selected ? Color.white : Color.accentColor)
-                        Text(L(page.rawValue)).lineLimit(1).minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(.horizontal, 9).frame(height: 32)
-                        .foregroundStyle(selected ? Color.white : .primary)
-                        .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Spacer()
-            VStack(alignment: .leading, spacing: 8) {
-                dot(L("系统代理"), store.session.active(4))
-                dot(L("虚拟网卡"), store.session.active(1))
-                dot(L("Rust 引擎"), store.ready)
-            }.padding(12).foregroundStyle(.secondary).font(.system(size: 11))
-        }.padding(.horizontal, 10).padding(.top, 46).padding(.bottom, 10)
+            if !icons {
+                VStack(alignment: .leading, spacing: 8) {
+                    dot(L("系统代理"), store.systemProxyOn)
+                    dot(L("虚拟网卡"), store.session.active(1))
+                    dot(L("Rust 引擎"), store.ready)
+                }.padding(12).foregroundStyle(.secondary).font(.system(size: 11))
+            }
+        }.padding(.horizontal, icons ? 7 : 10).padding(.top, 42).padding(.bottom, 10)
+            .frame(width: sidebarSize(icons: icons)).background(SidebarGlass())
     }
 
     private func dot(_ name: String, _ on: Bool) -> some View {
@@ -126,23 +280,26 @@ struct Shell: View {
         }.accessibilityLabel(name + ", " + (on ? L("已启用") : L("未启用")))
     }
 
-    private var header: some View {
+    private func header(tier: WindowTier, sidebarVisible: Bool) -> some View {
         HStack(spacing: 14) {
-            Button { expanded.toggle() } label: { Image(systemName: "sidebar.left") }
+            Button {
+                if tier == .compact { drawer.toggle() } else { expanded.toggle() }
+            } label: { Image(systemName: "sidebar.left") }
                 .help(L("显示或隐藏侧边栏")).keyboardShortcut("s", modifiers: [.command,.control])
-            Text(L(store.section.rawValue)).font(.system(size: 16, weight: .semibold))
+            Text(L(store.section.rawValue)).font(.system(size: 18, weight: .semibold))
             Spacer()
             if store.busy || store.starting { ProgressView().controlSize(.small) }
             if store.ready {
                 Button { store.section = .accounts } label: {
                     Label(store.current.string(2).orDash, systemImage: "person.crop.circle")
-                        .lineLimit(1).padding(.horizontal, 12).frame(height: 28)
+                        .lineLimit(1).truncationMode(.middle).padding(.horizontal, 12).frame(height: 28)
                         .background(.quaternary, in: Capsule())
                 }.help(L("管理账号"))
             }
             Button { store.reload() } label: { Image(systemName: "arrow.clockwise") }
                 .disabled(store.busy || store.starting).help(L("刷新状态")).keyboardShortcut("r")
-        }.buttonStyle(.plain).padding(.leading, expanded ? 24 : 90).padding(.trailing, 26).frame(height: 60)
+        }.buttonStyle(.plain).padding(.leading, sidebarVisible ? (tier == .medium ? 40 : 22) : 90)
+            .padding(.trailing, 20).frame(height: 52)
     }
 }
 
@@ -184,7 +341,7 @@ struct Line<Accessory: View>: View {
                     .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
+                Text(title).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(title)
                 if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 6)
@@ -234,6 +391,8 @@ struct Feature: View {
 }
 
 struct Overview: View {
+    @Environment(\.windowTier) private var tier
+    @Environment(\.dashboardWidth) private var width
     @ObservedObject var store: Store
     var state: Session { store.session }
     private func amount(_ field: Int) -> String {
@@ -241,77 +400,66 @@ struct Overview: View {
         return ByteCountFormatter.string(fromByteCount: Int64(state.stats.int(field)), countStyle: .binary)
     }
     var body: some View {
+        let height: CGFloat = width >= 1280 ? 270 : 234
         VStack(spacing: 14) {
-            HStack(spacing: 14) {
-                ConnectionCard(account: store.current.string(2).orDash, status: state.label, connected: state.connected,
-                               busy: store.busy || store.starting || state.phase == 8, actionTitle: store.actionTitle,
-                               location: AppLanguage.current.locale.localizedString(forRegionCode: state.geo.string(2)) ?? state.geo.string(3).orDash,
-                               country: state.geo.string(2),
-                               transport: state.transportLabel, family: state.raw.string(3).orDash,
-                               duration: state.duration, protection: state.protection,
-                               showPath: { store.showTraffic() }) { store.toggle() }
-                TrafficCard(samples: store.samples, connected: state.connected) { store.showTraffic() }
-            }.frame(height: 261)
-            MonitorCards(monitor: store.monitor, session: state, account: store.current) { store.showTraffic(site: $0) }
-                .frame(height: 310)
-            HStack(spacing: 14) {
-                metric(L("本次下载"), amount(3), "arrow.down", .teal)
-                metric(L("本次上传"), amount(2), "arrow.up", .orange)
-                metric(L("重连次数"), state.connected ? String(state.raw.int(11)) : "—", "arrow.triangle.2.circlepath", .blue)
-                metric(L("已启动服务"), store.ready ? "\(state.raw.messages(15).filter { $0.int(2) == 3 }.count)" : "—", "bolt.horizontal", .purple)
+            tier.cards {
+                ConnectionCard(store: store).frame(height: height)
+                TrafficCard(samples: store.samples, connected: state.connected) { store.showTraffic() }.frame(height: height)
             }
-            HStack(alignment: .top, spacing: 14) {
-                Foldout(title: L("快捷控制"), icon: "switch.2",
-                        summary: L("系统代理") + " " + onOff(4) + "  ·  TUN " + onOff(1)) {
-                    let vpn = store.caps.int(1) == 1 && (store.tunnelMode != .l4 || store.caps.int(27) == 1)
-                    Feature(store: store, key: .tun, name: L("虚拟网卡"), icon: "network",
-                            hint: vpn ? L("通过 TUN 接管应用流量") : L("需要可用的 macOS 后台服务"), available: vpn)
-                    Divider()
-                    let system = store.caps.int(4) == 1
-                    Feature(store: store, key: .system, name: L("系统代理"), icon: "display",
-                            hint: !system ? L("当前引擎不支持") : store.enabled(.http) ? L("使用本地 HTTP 代理") : L("请先启用 HTTP 代理"),
-                            available: system && store.enabled(.http))
-                    Divider()
-                    let chain = store.profile.message(22) != nil
-                    Feature(store: store, key: .chain, name: L("链式代理"), icon: "link",
-                            hint: chain ? L("通过 WARP 连接已配置的出口") : L("未配置上游出口"), available: chain)
+            HStack(spacing: 12) {
+                metric(L("本次下载"), amount(3), "arrow.down", .blue)
+                Divider().frame(height: 32)
+                metric(L("本次上传"), amount(2), "arrow.up", .purple)
+                Divider().frame(height: 32)
+                metric(L("重连次数"), state.connected ? String(state.raw.int(11)) : "—", "arrow.triangle.2.circlepath", .secondary)
+                Divider().frame(height: 32)
+                metric(L("已启动服务"), store.ready ? "\(state.raw.messages(15).filter { $0.int(2) == 3 }.count)" : "—", "server.rack", .secondary)
+            }.modifier(OverviewSurface())
+            MonitorCards(store: store, monitor: store.monitor) { sessionDetails }
+        }
+    }
+
+    private var sessionDetails: some View {
+        tier.cards {
+            Foldout(title: L("快捷控制"), icon: "switch.2",
+                    summary: L("链式代理") + " " + (store.enabled(.chain) ? L("已开启") : L("已关闭"))) {
+                let chain = store.profile.message(22) != nil
+                Feature(store: store, key: .chain, name: L("链式代理"), icon: "link",
+                        hint: chain ? L("通过 WARP 连接已配置的出口") : L("未配置上游出口"), available: chain)
+            }
+            Foldout(title: L("连接详情"), icon: "slider.horizontal.3",
+                    summary: "SOCKS5   " + (state.active(2) ? state.frontend(2)?.strings(3).first ?? "—" : L("未监听"))) {
+                Line(L("出口 IP"), "globe") { CopyAddress(text: state.address) }
+                Divider()
+                Line(L("协议"), "point.3.connected.trianglepath.dotted") {
+                    Text(verbatim: state.transportLabel + " · " + state.raw.string(3).orDash)
                 }
-                Foldout(title: L("连接详情"), icon: "slider.horizontal.3",
-                        summary: "SOCKS5   " + (state.active(2) ? state.frontend(2)?.strings(3).first ?? "—" : L("未监听"))) {
-                    Line(L("出口 IP"), "globe") { CopyAddress(text: state.address) }
-                    Divider()
-                    Line(L("隧道模式"), "point.3.connected.trianglepath.dotted") {
-                        Text(verbatim: state.tunnelMode?.title ?? "—")
+                Divider()
+                Line(L("虚拟网卡"), "network") { Text(state.active(1) ? L("已开启") : L("已关闭")) }
+                Divider()
+                Line(L("断网保护"), "shield") { Text(state.protection) }
+                Divider()
+                ForEach([3,2], id: \.self) { kind in
+                    Line(kind == 3 ? "HTTP" : "SOCKS5", kind == 3 ? "server.rack" : "cable.connector",
+                         note: state.active(kind) ? L("监听中") : L("未监听")) {
+                        CopyAddress(text: store.addresses(kind).first ?? "")
                     }
-                    Divider()
-                    ForEach([3,2], id: \.self) { kind in
-                        Line(kind == 3 ? "HTTP" : "SOCKS5", kind == 3 ? "server.rack" : "cable.connector",
-                             note: state.active(kind) ? L("监听中") : L("未监听")) {
-                            CopyAddress(text: store.addresses(kind).first ?? "")
-                        }
-                        if kind == 3 { Divider() }
-                    }
+                    if kind == 3 { Divider() }
                 }
             }
         }
     }
 
-    private func onOff(_ kind: Int) -> String {
-        state.active(kind) ? L("已开启") : L("已关闭")
-    }
-
     private func metric(_ title: String, _ value: String, _ icon: String, _ tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 15, weight: .medium)).foregroundStyle(tint)
+                .frame(width: 30, height: 30).background(tint.opacity(0.10), in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.system(size: 12)).foregroundStyle(.secondary)
-                Spacer()
-                Image(systemName: icon).foregroundStyle(tint)
-            }
-            Text(value).font(.system(size: 20, weight: .semibold, design: .rounded)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.7)
-        }.padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 72)
-            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
-            .overlay(RoundedRectangle(cornerRadius: 13).stroke(.primary.opacity(0.07)))
+                Text(value).font(.system(size: 19, weight: .semibold)).monospacedDigit()
+            }.lineLimit(1).minimumScaleFactor(0.7)
+        }.padding(.leading, width >= 900 ? 10 : 0)
+            .frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
     }
 }
 

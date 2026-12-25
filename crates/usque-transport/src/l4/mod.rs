@@ -28,6 +28,8 @@ pub(crate) mod tun_wire;
 pub(crate) use actor::{L4Actor, SessionHandle};
 pub(crate) use client::L4Client;
 pub(crate) use runtime::L4Runtime;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::should_preconnect_gateway as is_gateway;
 pub(crate) use stream::{BufferBudget, L4Metrics, OpenRequest};
 pub(crate) use tun::L4TunIo;
 

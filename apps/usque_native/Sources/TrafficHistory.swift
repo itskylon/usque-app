@@ -3,23 +3,35 @@ import SwiftUI
 struct TrafficHistoryCard: View {
     @ObservedObject var store: Store
 
+    var overview = false
+
     private struct Identity: Hashable {
         let profile: String
         let engine: ObjectIdentifier?
     }
 
     var body: some View {
-        HistoryPanel(store: store, monitor: store.monitor, profile: store.accountID)
+        HistoryPanel(store: store, monitor: store.monitor, profile: store.accountID, overview: overview)
             .id(Identity(profile: store.accountID, engine: store.engine.map(ObjectIdentifier.init)))
     }
 }
 
 private struct HistoryPanel: View {
+    @Environment(\.windowTier) private var tier
     @ObservedObject var store: Store
     @ObservedObject var monitor: NetworkMonitor
     let profile: String
     @Environment(\.colorScheme) private var scheme
-    @State private var period = TrafficPeriod.week
+    let overview: Bool
+    @State private var period: TrafficPeriod
+
+    init(store: Store, monitor: NetworkMonitor, profile: String, overview: Bool) {
+        self.store = store
+        self.monitor = monitor
+        self.profile = profile
+        self.overview = overview
+        _period = State(initialValue: overview ? .today : .week)
+    }
     @State private var report: TrafficReport?
     @State private var unavailable = false
     @State private var unsupported = false
@@ -63,20 +75,9 @@ private struct HistoryPanel: View {
     private var upload: Color { .trafficUpload(scheme) }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
-        VStack(alignment: .leading, spacing: 22) {
-            header
-            HStack(spacing: 22) {
-                measurements.frame(width: 244)
-                Divider()
-                chart
-            }.frame(height: 202)
+        Group {
+            if overview { summary } else { fullCard }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 22)
-        .frame(maxWidth: .infinity)
-        .background(scheme == .dark ? Color(red: 0.128, green: 0.146, blue: 0.18) : .white, in: shape)
-        .overlay(shape.stroke(.primary.opacity(0.12), lineWidth: 1))
         .alert(L("清空流量历史"), isPresented: $confirm) {
             Button(L("取消"), role: .cancel) { }
             Button(L("清空"), role: .destructive) { clearHistory() }
@@ -86,6 +87,10 @@ private struct HistoryPanel: View {
         }
         #if UI_CHECK
         .onAppear {
+            if overview {
+                report = TrafficReport.preview(period)
+                return
+            }
             guard let preview = store.routePreview, store.session.connected else { return }
             period = preview.period
             if period != .session { report = TrafficReport.preview(period) }
@@ -93,6 +98,54 @@ private struct HistoryPanel: View {
         #else
         .task(id: schedule) { await poll(schedule) }
         #endif
+    }
+
+    private var fullCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
+        return VStack(alignment: .leading, spacing: 22) {
+            header
+            tier.row(spacing: 22) {
+                measurements.frame(width: tier == .compact ? nil : 244, height: 202)
+                Divider().frame(height: tier == .compact ? nil : 202)
+                chart.frame(height: 202)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity)
+        .background(scheme == .dark ? Color(red: 0.128, green: 0.146, blue: 0.18) : .white, in: shape)
+        .overlay(shape.stroke(.primary.opacity(0.12), lineWidth: 1))
+    }
+
+    private var summary: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 7) {
+                Button { store.showTraffic() } label: {
+                    HStack(spacing: 5) {
+                        Text(L("流量统计")).font(.system(size: 14, weight: .semibold))
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.buttonStyle(.plain).help(L("仅统计当前账号经 Usque 处理的流量，历史保存在本机 90 天。"))
+                Spacer(minLength: 0)
+                if let warning {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help(warning)
+                        .accessibilityLabel(warning)
+                }
+                Text(values.map { TrafficSize(Double($0.total)).label } ?? "—")
+                    .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                Picker(L("流量统计"), selection: $period) {
+                    Text(TrafficPeriod.today.title).tag(TrafficPeriod.today)
+                    Text(TrafficPeriod.month.title).tag(TrafficPeriod.month)
+                }.labelsHidden().pickerStyle(.segmented).controlSize(.small).fixedSize().disabled(unsupported)
+            }.lineLimit(1).minimumScaleFactor(0.74)
+            if unsupported {
+                Text(L("当前引擎不支持流量历史")).foregroundStyle(.secondary).frame(maxHeight: .infinity)
+            } else if let visible, visible.bytes != nil {
+                TrafficColumns(report: visible, download: .blue, upload: .purple).id(period)
+            } else {
+                chart.frame(maxHeight: .infinity)
+            }
+        }
     }
 
     private var header: some View {
@@ -256,7 +309,7 @@ private struct HistoryPanel: View {
                 // their live session counts under a historical period.
                 if case EngineError.rejected("INVALID_ARGUMENT") = error, !store.busy, !store.starting {
                     unsupported = true
-                    period = .session
+                    if !overview { period = .session }
                     return
                 }
                 unavailable = true

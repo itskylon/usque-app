@@ -69,8 +69,69 @@ fn setup() -> (
         loopback_ip: "127.0.0.1".into(),
         port: 8080,
         lease: Uuid::new_v4().to_string(),
+        policy_listener: false,
     };
     (dir, proxy, owner, Uuid::new_v4(), request)
+}
+#[test]
+fn only_a_live_explicit_policy_lease_belongs_to_engines_of_the_same_user() {
+    let (_dir, mut proxy, owner, connection, mut request) = setup();
+    request.port = 1090;
+    proxy.acquire(owner, connection, request.clone()).unwrap();
+    assert!(!proxy.own_policy_active(owner), "ordinary proxy on 1090");
+    proxy.lost(connection);
+
+    request.policy_listener = true;
+    for (ip, port) in [("::1", 1090), ("127.0.0.2", 1090), ("127.0.0.1", 1089)] {
+        let bad = MacosProxyListener {
+            loopback_ip: ip.into(),
+            port,
+            ..request.clone()
+        };
+        assert_eq!(
+            proxy.acquire(owner, connection, bad),
+            Err(Failure::Protocol)
+        );
+        assert!(!proxy.active() && !proxy.pending());
+    }
+
+    for _ in 0..2 {
+        request.lease = Uuid::new_v4().to_string();
+        proxy.acquire(owner, connection, request.clone()).unwrap();
+        assert!(proxy.own_policy_active(Owner { pid: 21, ..owner }));
+        assert!(!proxy.own_policy_active(Owner { uid: 502, ..owner }));
+        let lease = Some(lease_id(&request.lease).unwrap());
+        assert_eq!(
+            proxy.release(owner, Uuid::new_v4(), lease),
+            Err(Failure::Busy)
+        );
+        assert!(proxy.own_policy_active(owner));
+        proxy.release(owner, connection, lease).unwrap();
+        assert!(!proxy.own_policy_active(owner));
+        assert!(proxy.backend.0.lock().unwrap().0[0].values.is_empty());
+    }
+}
+
+#[test]
+fn interrupted_policy_release_never_appears_as_a_healthy_policy_lease() {
+    let (_dir, mut proxy, owner, connection, mut request) = setup();
+    request.port = 1090;
+    request.policy_listener = true;
+    let lease = Some(lease_id(&request.lease).unwrap());
+    proxy.acquire(owner, connection, request).unwrap();
+    proxy.backend.0.lock().unwrap().1 = true;
+    assert_eq!(
+        proxy.release(owner, connection, lease),
+        Err(Failure::RecoveryIncomplete)
+    );
+    assert!(proxy.owns(connection));
+    assert!(!proxy.own_policy_active(owner));
+    proxy.lost(connection);
+    assert!(proxy.pending());
+    assert!(!proxy.own_policy_active(owner));
+    proxy.backend.0.lock().unwrap().1 = false;
+    proxy.release(owner, Uuid::new_v4(), None).unwrap();
+    assert!(!proxy.pending());
 }
 #[test]
 fn repeated_connections_restore_owned_fields_and_preserve_foreign_edits_without_prompting() {

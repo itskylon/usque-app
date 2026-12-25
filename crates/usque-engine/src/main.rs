@@ -88,10 +88,20 @@ async fn run(
     #[cfg(target_os = "macos")]
     {
         let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+        if arguments == ["--macos-policy-service"] {
+            return Ok(usque_engine::serve_policy().await?);
+        }
+        if arguments == ["--macos-policy-recover"] {
+            match usque_engine::recover_policy_proxy().await {
+                Ok(()) => println!("OK"),
+                Err(error) => println!("ERR {}", error.code()),
+            }
+            return Ok(());
+        }
         if arguments == ["--macos-agent-build-info"] {
             println!(
                 "{}",
-                serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "architecture": std::env::consts::ARCH, "protocol": 3, "test_tun_enabled": usque_engine::macos_agent::TEST_TUN_ENABLED})
+                serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "architecture": std::env::consts::ARCH, "protocol": 3, "policy_proxy": true, "test_tun_enabled": usque_engine::macos_agent::TEST_TUN_ENABLED})
             );
             return Ok(());
         }

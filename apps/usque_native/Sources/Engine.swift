@@ -14,6 +14,16 @@ enum EngineError: LocalizedError {
         case .untrustedPeer: return L("无法确认网络引擎属于当前用户，已停止通信。")
         case .timeout: return L("网络引擎响应超时，请刷新状态。")
         case .frameTooLarge: return L("网络引擎消息超出大小限制。")
+        case .rejected("MACOS_PROXY_AGENT_REQUIRED"): return L("开启系统代理前，请在“代理设置”中修复后台服务。")
+        case .rejected("WARP_TUN_REQUIRED"): return L("全局 WARP 需要虚拟网卡，请先检查 macOS 后台服务。")
+        case .rejected("POLICY_IMPORT_REQUIRED"): return L("从 Surge 导入策略组后即可启用分流。")
+        case .rejected("POLICY_START_FAILED"): return L("分流入口启动失败或已停止，请检查端口。")
+        case .rejected("DISABLE_KILL_SWITCH_FIRST"): return L("切换到规则代理前，请先关闭断网保护。")
+        case .rejected("POLICY_LOOPBACK_REQUIRED"), .rejected("POLICY_PROXY_AUTH"):
+            return L("请使用无需认证的本机回环监听地址，并避开分流保留端口。")
+        case .rejected("SYSTEM_PROXY_RECOVERY_PENDING"): return L("系统代理尚未恢复，请关闭系统代理重试。")
+        case .rejected("SYSTEM_PROXY_PERMISSION_CANCELLED"): return L("已取消系统代理授权。")
+        case .rejected("ENGINE_NOT_OWNED"): return L("请先退出共用引擎的其他客户端。")
         case .rejected(Self.recoveryCode):
             return L("macOS 后台服务未能确认网络已恢复。请重试恢复，若仍失败请修复后台服务。")
         case .rejected(let code): return String(format: L("网络引擎未能完成操作（%@）。"), code)
@@ -27,25 +37,35 @@ actor Engine {
     private let socketPath: String
     private let io = DispatchQueue(label: "usque.native.control", qos: .userInitiated)
     // A bounded HTTPS probe must not stall status polling or disconnect.
+    private let subscriptionIO = DispatchQueue(label: "usque.native.subscriptions", qos: .userInitiated)
     private let probeIO = DispatchQueue(label: "usque.native.probe", qos: .utility)
 
     init(socketPath: String) {
         self.socketPath = socketPath
     }
 
+    #if INTEGRATION
+    private var simulation: (@Sendable (Int, Wire) async throws -> Wire)?
+    func simulate(_ handler: @escaping @Sendable (Int, Wire) async throws -> Wire) { simulation = handler }
+    #endif
+
     func call(_ field: Int, _ payload: Wire = Wire()) async throws -> Wire {
         try Task.checkCancellation()
+        #if INTEGRATION
+        if let simulation { return try await simulation(field, payload) }
+        #endif
         let requestID = UUID().uuidString
         let request = Wire().setting(1, requestID).setting(field, payload)
         let timeout: TimeInterval
         switch field {
-        case 10, 11, 24, 38...40, 42, 50, 55: timeout = 5
-        case 23, 26, 34, 35, 49, 51: timeout = 90
+        case 10, 11, 24, 38...40, 42, 50, 55, 57: timeout = 5
+        case 23, 26, 34, 35, 49, 51, 54: timeout = 90
         default: timeout = 30
         }
         let path = socketPath
         let response: Wire = try await withCheckedThrowingContinuation { continuation in
-            (field == 56 ? probeIO : io).async {
+            let queue = field == 54 ? subscriptionIO : (field == 56 ? probeIO : io)
+            queue.async {
                 continuation.resume(with: Result {
                     try ControlSocket.exchange(path: path, request: request.data, timeout: timeout)
                 })

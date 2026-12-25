@@ -87,13 +87,21 @@ impl Authorization {
             count: 1,
             items: &mut item,
         };
-        let flags = EXTEND_RIGHTS | if interactive { INTERACTION_ALLOWED } else { 0 };
-        // SAFETY: this object owns the reference; the bounded right set remains
-        // live through the call. Only explicit user actions permit interaction.
-        // No password, credential environment or external form enters Usque.
-        status(unsafe {
-            (self.api.copy_rights)(self.handle, &rights, ptr::null(), flags, ptr::null_mut())
-        })
+        let request = |flags| {
+            // SAFETY: this object owns the reference and the single-item right
+            // set remains live. No password or external form enters Usque.
+            status(unsafe {
+                (self.api.copy_rights)(self.handle, &rights, ptr::null(), flags, ptr::null_mut())
+            })
+        };
+        // Revalidate the current grant silently. Only an explicit toggle may
+        // ask macOS to interact if that grant is missing or has expired.
+        match request(EXTEND_RIGHTS) {
+            Err(Error::PermissionRequired) if interactive => {
+                request(EXTEND_RIGHTS | INTERACTION_ALLOWED)
+            }
+            result => result,
+        }
     }
     pub(super) fn as_ptr(&self) -> *mut c_void {
         self.handle
@@ -207,14 +215,14 @@ mod tests {
     #[test]
     fn connect_disconnect_reconnect_reuse_one_network_authorization() {
         let auth = authorization();
-        auth.require_network_right(true).unwrap();
-        auth.require_network_right(false).unwrap();
-        auth.require_network_right(true).unwrap();
+        for _ in 0..4 {
+            auth.require_network_right(true).unwrap();
+        }
         auth.require_network_right(false).unwrap();
         drop(auth);
         STATE.with_borrow(|state| {
             assert_eq!((state.creates, state.prompts, state.frees), (1, 1, 1));
-            assert_eq!(state.requests, [3, 2, 3, 2]);
+            assert_eq!(state.requests, [2, 3, 2, 2, 2, 2]);
         });
     }
 
@@ -233,7 +241,7 @@ mod tests {
         auth.require_network_right(true).unwrap();
         STATE.with_borrow(|state| {
             assert_eq!((state.creates, state.prompts), (1, 2));
-            assert_eq!(state.requests, [3, 2, 3]);
+            assert_eq!(state.requests, [2, 3, 2, 2, 3]);
         });
     }
 
@@ -248,6 +256,9 @@ mod tests {
         );
         STATE.with_borrow(|state| assert_eq!(state.prompts, 1));
         auth.require_network_right(true).unwrap();
-        STATE.with_borrow(|state| assert_eq!(state.prompts, 2));
+        STATE.with_borrow(|state| {
+            assert_eq!(state.prompts, 2);
+            assert_eq!(state.requests, [2, 3, 2, 2, 3]);
+        });
     }
 }

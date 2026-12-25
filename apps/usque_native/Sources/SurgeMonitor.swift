@@ -19,6 +19,14 @@ enum SurgeMonitor {
     }
 
     private static func query(_ arguments: [String], field: String) async -> String? {
+        guard let data = await response(arguments),
+              let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = result[field] as? String else { return nil }
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    static func response(_ arguments: [String], limit: Int = 64 * 1024) async -> Data? {
         guard !Task.isCancelled,
               NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac")
                 .contains(where: { !$0.isTerminated }) else { return nil }
@@ -44,17 +52,13 @@ enum SurgeMonitor {
                 let running = process.isRunning
                 let count = read(fd, &bytes, bytes.count)
                 if count > 0 {
-                    guard data.count + count <= 64 * 1024 else { return nil }
+                    guard data.count + count <= limit else { return nil }
                     data.append(contentsOf: bytes.prefix(count))
                     continue
                 }
                 if count < 0 && errno != EAGAIN && errno != EINTR { return nil }
                 if !running && count == 0 {
-                    guard process.terminationStatus == 0,
-                          let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let value = result[field] as? String else { return nil }
-                    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return text.isEmpty ? nil : text
+                    return process.terminationStatus == 0 ? data : nil
                 }
                 try await Task.sleep(for: .milliseconds(25))
             }

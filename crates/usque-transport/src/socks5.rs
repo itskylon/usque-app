@@ -23,7 +23,7 @@ use usque_core::{OperatingMode, Profile, ProxyAuthCredentials};
 use crate::dns::{CandidateResolution, Resolver};
 use crate::geo_direct::{
     DIRECT_FAMILY_UNAVAILABLE, GeoDirectPolicy, GeoRoute, GeoTarget, RoutedTcpStream,
-    bind_protected_udp, connect_routed, direct_family_available,
+    bind_protected_udp, connect_routed_logged, direct_family_available,
 };
 use crate::h2::{MasqueTlsIdentity, TransportError};
 use crate::netstack::{
@@ -393,11 +393,28 @@ async fn serve_client(
 }
 
 async fn serve_connect(
-    mut client: TcpStream,
+    client: TcpStream,
     context: Arc<SocksContext>,
     request: SocksRequest,
 ) -> Result<(), TransportError> {
+    let entry = crate::request_log::begin(&client);
+    match &request.target {
+        Target::Domain(name) => entry.target(name, request.port),
+        Target::Address(ip) => entry.target(&ip.to_string(), request.port),
+    }
+    entry
+        .run(relay_socks(client, context, request, &entry))
+        .await
+}
+
+async fn relay_socks(
+    mut client: TcpStream,
+    context: Arc<SocksContext>,
+    request: SocksRequest,
+    entry: &crate::request_log::Entry,
+) -> Result<(), TransportError> {
     if request.port == 0 {
+        entry.fail("invalid_port");
         send_reply(
             &mut client,
             REPLY_ADDRESS_UNSUPPORTED,
@@ -411,7 +428,7 @@ async fn serve_connect(
     let mut early_data = Vec::new();
     let mut client_read_eof = false;
     let mut peeked_full_prefix = false;
-    let connecting = connect_remote(&context, &request.target, request.port);
+    let connecting = connect_remote_inner(&context, &request.target, request.port, Some(entry));
     tokio::pin!(connecting);
     let result = loop {
         // A bounded prefix preserves pipelined bytes and lets a waiting client
@@ -439,9 +456,16 @@ async fn serve_connect(
             result = &mut connecting => break result,
         }
     };
-    let mut remote = match result {
+    let remote = match result {
         Ok(remote) => remote,
         Err(error) => {
+            entry.fail(match error.reply {
+                REPLY_CONNECTION_NOT_ALLOWED => "routing_rejected",
+                REPLY_CONNECTION_REFUSED => "connection_refused",
+                REPLY_HOST_UNREACHABLE => "host_unreachable",
+                REPLY_NETWORK_UNREACHABLE => "network_unreachable",
+                _ => "dial_failed",
+            });
             send_reply(
                 &mut client,
                 error.reply,
@@ -452,7 +476,9 @@ async fn serve_connect(
         }
     };
 
+    entry.opened();
     send_reply(&mut client, REPLY_SUCCEEDED, remote.local_addr()?).await?;
+    let mut remote = entry.meter(remote);
     tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => Ok(()),
@@ -481,13 +507,32 @@ async fn udp_epoch_ended(health: &mut watch::Receiver<RuntimeHealth>, epoch: Opt
 }
 
 async fn serve_udp_association(
-    mut control: TcpStream,
+    control: TcpStream,
     peer: SocketAddr,
     context: Arc<SocksContext>,
     request: SocksRequest,
 ) -> Result<(), TransportError> {
+    // One control connection can multiplex unrelated targets and exits.
+    // Attribute accepted UDP payload bytes to that connection, without capturing
+    // individual datagrams, DNS questions or a misleading single destination.
+    let entry = crate::request_log::begin(&control);
+    entry
+        .run(relay_udp_association(
+            control, peer, context, request, &entry,
+        ))
+        .await
+}
+
+async fn relay_udp_association(
+    mut control: TcpStream,
+    peer: SocketAddr,
+    context: Arc<SocksContext>,
+    request: SocksRequest,
+    entry: &crate::request_log::Entry,
+) -> Result<(), TransportError> {
     let dns = context.resolver.stream_dns();
     if context.channel.is_none() && dns.is_none() {
+        entry.fail("udp_unavailable");
         send_reply(
             &mut control,
             REPLY_COMMAND_UNSUPPORTED,
@@ -518,6 +563,7 @@ async fn serve_udp_association(
         && let Some(admission) = &context.admission
     {
         let Some(lease) = admission.reserve_udp_buffers() else {
+            entry.fail("budget_exhausted");
             send_reply(&mut control, REPLY_GENERAL_FAILURE, unspecified_for(peer)).await?;
             return Ok(());
         };
@@ -543,6 +589,7 @@ async fn serve_udp_association(
                 (Arc::new(crate::proxy_udp::DirectOnly), true)
             }
             Err(error) => {
+                entry.fail("udp_unavailable");
                 send_reply(
                     &mut control,
                     if matches!(error, crate::tcp::DialError::Rejected(7)) {
@@ -560,6 +607,7 @@ async fn serve_udp_association(
     let relay = Arc::new(TokioUdpSocket::bind(SocketAddr::new(relay_ip, 0)).await?);
     let relay_address = relay.local_addr()?;
     send_reply(&mut control, REPLY_SUCCEEDED, relay_address).await?;
+    entry.opened();
 
     let packet_limit = if dns.is_some() {
         16 * 1024 - 48
@@ -665,6 +713,7 @@ async fn serve_udp_association(
                         if let Err(error) = result { break Err(TransportError::Io(error)); }
                     }
                 }
+                entry.download(reply.packet.len().saturating_sub(reply.header_bytes));
                 // Keep the query/response reservation until delivery finishes.
                 drop(reply);
                 idle.as_mut().reset(Instant::now() + context.udp_idle_timeout);
@@ -730,7 +779,10 @@ async fn serve_udp_association(
                     let mut response = vec![0, 0, 0];
                     crate::proxy_exit::encode_target(&target, &mut response);
                     response.extend_from_slice(&refused);
-                    let _ = relay.send_to(&response, source).await;
+                    entry.upload(parsed.payload.len());
+                    if relay.send_to(&response, source).await.is_ok() {
+                        entry.download(refused.len());
+                    }
                     continue;
                 }
                 if tunnel_udp_unavailable && route == GeoRoute::Tunnel && !valid_dns
@@ -753,6 +805,7 @@ async fn serve_udp_association(
                     };
                     let mut packet = vec![0, 0, 0];
                     crate::proxy_exit::encode_target(&target, &mut packet);
+                    entry.upload(parsed.payload.len());
                     // Pin the first accepted client before asynchronous work.
                     // A pending query must not leave this association claimable
                     // by another endpoint sharing the TCP peer's address.
@@ -776,6 +829,7 @@ async fn serve_udp_association(
                             _ = control.read_u8() => break Ok(()),
                             result = relay.send_to(&packet, source) => {
                                 if let Err(error) = result { break Err(TransportError::Io(error)); }
+                                entry.download(response.len());
                             }
                         }
                         continue;
@@ -814,6 +868,7 @@ async fn serve_udp_association(
                     let lease = (udp_sends.len() < 4).then(|| context.admission.as_ref()
                         .and_then(|admission| admission.reserve_udp_dns_query(parsed.payload.len()))).flatten();
                     let Some(lease) = lease else { continue; };
+                    entry.upload(parsed.payload.len());
                     let payload = parsed.payload.to_vec();
                     let target = parsed.target;
                     let port = parsed.port;
@@ -881,6 +936,7 @@ async fn serve_udp_association(
                 if let Err(error) = relay.send_to(&packet, client_endpoint).await {
                     break Err(TransportError::Io(error));
                 }
+                entry.download(response.payload.len());
                 idle.as_mut().reset(Instant::now() + context.udp_idle_timeout);
                 if let Some(remaining) = &mut paused_remaining { *remaining = context.udp_idle_timeout; }
             }
@@ -2233,18 +2289,20 @@ struct ConnectFailure {
     message: String,
 }
 
+#[cfg(test)]
 async fn connect_remote(
     context: &SocksContext,
     target: &Target,
     port: u16,
 ) -> Result<RoutedTcpStream, ConnectFailure> {
-    connect_remote_inner(context, target, port).await
+    connect_remote_inner(context, target, port, None).await
 }
 
 async fn connect_remote_inner(
     context: &SocksContext,
     target: &Target,
     port: u16,
+    entry: Option<&crate::request_log::Entry>,
 ) -> Result<RoutedTcpStream, ConnectFailure> {
     let policy = context.geo_policy.freeze_routing();
     let resolver = context
@@ -2256,11 +2314,12 @@ async fn connect_remote_inner(
         Target::Address(address) => GeoTarget::Ip(*address),
         Target::Domain(name) => GeoTarget::Host(name),
     };
-    connect_routed(
+    connect_routed_logged(
         &policy,
         context.protector.as_ref(),
         Arc::clone(&context.counters),
         (geo_target, port, Some(resolver)),
+        entry.map(|entry| (entry, context.edge_resolved)),
         (
             |reason| ConnectFailure {
                 reply: REPLY_HOST_UNREACHABLE,
@@ -2785,6 +2844,7 @@ mod tests {
                 .await
             });
             let mut client = TcpStream::connect(address).await.unwrap();
+            let peer = client.local_addr().unwrap().port();
             client.write_all(payload).await.unwrap();
             client.shutdown().await.unwrap();
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2799,6 +2859,22 @@ mod tests {
             assert_eq!(&reply[10..], b"done");
             origin.await.unwrap();
             task.await.unwrap().unwrap();
+            let journal: serde_json::Value =
+                serde_json::from_str(&crate::request_log::query(0, "", false)).unwrap();
+            let row = journal["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["entry"] == address.port() && r["peer"] == peer)
+                .unwrap();
+            assert_eq!(row["host"], "10.0.0.2");
+            assert_eq!(row["port"], 8080);
+            assert_eq!(row["exit"], "WARP");
+            assert_eq!(row["dns"], "");
+            assert_eq!(row["up"], payload.len());
+            assert_eq!(row["down"], 4);
+            assert_eq!(row["state"], "closed");
+            assert!(row["ms"].is_number());
             cancel.cancel();
             for task in tasks {
                 task.abort();
@@ -2932,6 +3008,18 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(&data[..count], &[42]);
+        let journal: serde_json::Value =
+            serde_json::from_str(&crate::request_log::query(0, "", false)).unwrap();
+        let peer = control.local_addr().unwrap().port();
+        let row = journal["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["entry"] == address.port() && r["peer"] == peer)
+            .unwrap();
+        assert_eq!(row["up"], 1);
+        assert_eq!(row["host"], "");
+        assert_eq!(row["state"], "active");
         drop(control);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await

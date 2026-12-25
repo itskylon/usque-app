@@ -2,7 +2,7 @@ import SwiftUI
 
 struct TrafficRoutePage: View {
     @ObservedObject var store: Store
-    @StateObject private var origin = OriginLocator()
+    private var origin: OriginLocator { store.origin }
 
     var body: some View {
         let scope = RouteScope(store.session, account: store.accountID, engine: store.engine)
@@ -14,7 +14,7 @@ struct TrafficRoutePage: View {
         #if !UI_CHECK
         .onAppear { origin.start() }
         .onDisappear { origin.stop() }
-        .onChange(of: OriginNetwork(store.session)) { _ in origin.networkChanged() }
+        .onChange(of: OriginNetwork(store.session, systemProxy: store.systemProxyOn)) { _ in origin.networkChanged() }
         #endif
     }
 }
@@ -84,7 +84,7 @@ private struct ConnectionPathCard: View {
             .environment(\.locale, AppLanguage.current.locale)
         }
         .sheet(isPresented: $editing) { RouteSiteEditor(locate: $locate) { select($0) } }
-        .sheet(isPresented: $choosingCity) { OriginSheet(locator: origin, network: OriginNetwork(store.session)) }
+        .sheet(isPresented: $choosingCity) { OriginSheet(locator: origin, network: OriginNetwork(store.session, systemProxy: store.systemProxyOn)) }
         .onAppear {
             #if UI_CHECK
             site = store.routePreview?.site
@@ -144,7 +144,7 @@ private struct ConnectionPathCard: View {
     }
 
     private func strip(_ path: [RouteNode]) -> some View {
-        RouteStrip(nodes: path, site: site, observation: observation, origin: origin, network: OriginNetwork(store.session))
+        RouteStrip(nodes: path, site: site, observation: observation, origin: origin, network: OriginNetwork(store.session, systemProxy: store.systemProxyOn))
             .frame(height: 82)
     }
 
@@ -350,7 +350,7 @@ private struct ConnectionPathCard: View {
             HStack(spacing: 8) {
                 Image(systemName: site == nil ? "point.3.connected.trianglepath.dotted" : "globe")
                     .foregroundStyle(Color.accentColor)
-                Text(verbatim: site?.title ?? L("当前连接")).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: site?.title ?? L("当前连接")).lineLimit(1).truncationMode(.middle).help(site?.title ?? L("当前连接"))
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 11).frame(height: 34)

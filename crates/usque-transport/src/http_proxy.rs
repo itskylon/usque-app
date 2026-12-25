@@ -31,7 +31,7 @@ use ts_netstack_smoltcp::CreateSocket;
 use usque_core::{OperatingMode, Profile, ProxyAuthCredentials};
 
 use crate::dns::{CandidateResolution, Resolver};
-use crate::geo_direct::{GeoDirectPolicy, GeoTarget, RoutedTcpStream, connect_routed};
+use crate::geo_direct::{GeoDirectPolicy, GeoTarget, RoutedTcpStream, connect_routed_logged};
 use crate::h2::{MasqueTlsIdentity, TransportError};
 use crate::netstack::{
     PacketStack, ProxyPerformanceSnapshot, RuntimeHealth, RuntimePath, TrafficCounters,
@@ -371,7 +371,10 @@ async fn run_listener(listener: TcpListener, context: Arc<HttpContext>) {
 }
 
 async fn serve_client(client: TcpStream, context: Arc<HttpContext>) -> Result<(), TransportError> {
-    let pool = Arc::new(SessionPool::new(Arc::clone(&context)));
+    let pool = Arc::new(SessionPool {
+        source: crate::request_log::source(&client),
+        ..SessionPool::new(Arc::clone(&context))
+    });
     let service_context = Arc::clone(&context);
     let service = service_fn(move |request| {
         handle_request(request, Arc::clone(&service_context), Arc::clone(&pool))
@@ -400,7 +403,7 @@ async fn handle_request(
     }
 
     let response = if request.method() == Method::CONNECT {
-        handle_connect(&mut request, context).await
+        handle_connect(&mut request, context, &pool.source).await
     } else {
         handle_forward(request, pool).await
     };
@@ -444,12 +447,16 @@ fn proxy_auth_required() -> Response<ProxyBody> {
 async fn handle_connect(
     request: &mut Request<Incoming>,
     context: Arc<HttpContext>,
+    source: &crate::request_log::Source,
 ) -> Response<ProxyBody> {
     let destination = match connect_destination(request.uri()) {
         Ok(destination) => destination,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message, false),
     };
-    let remote = match connect_remote(&context, &destination.host, destination.port).await {
+    let policy = context.geo_policy.freeze_routing();
+    let entry = source.begin();
+    entry.target(&destination.host, destination.port);
+    let remote = match connect_remote_with_policy(&context, &policy, &destination, &entry).await {
         Ok(remote) => remote,
         Err(RemoteConnectError::Rejected) => {
             return error_response(StatusCode::FORBIDDEN, "routing_rejected", false);
@@ -468,15 +475,18 @@ async fn handle_connect(
     let upgrade = hyper::upgrade::on(request);
     let cancellation = context.cancellation.clone();
     tokio::spawn(async move {
-        let Ok(upgraded) = upgrade.await else {
-            return;
-        };
-        tokio::select! {
-            _ = cancellation.cancelled() => {}
-            result = relay_connect_upgrade(upgraded, remote, context.relay_buffer) => {
-                if let Err(error) = result {
-                    if context.admission.is_some() { tracing::debug!("L4 HTTP CONNECT relay ended"); } else { tracing::debug!(%error, "HTTP CONNECT relay ended"); }
-                }
+        let result = entry.run(async {
+            let upgraded = upgrade.await.map_err(std::io::Error::other)?;
+            tokio::select! {
+                _ = cancellation.cancelled() => Ok(()),
+                result = relay_connect_upgrade(upgraded, remote, context.relay_buffer, &entry) => result,
+            }
+        }).await;
+        if let Err(error) = result {
+            if context.admission.is_some() {
+                tracing::debug!("L4 HTTP CONNECT relay ended");
+            } else {
+                tracing::debug!(%error, "HTTP CONNECT relay ended");
             }
         }
     });
@@ -488,9 +498,11 @@ async fn handle_connect(
 
 async fn relay_connect_upgrade(
     upgraded: hyper::upgrade::Upgraded,
-    mut remote: RoutedTcpStream,
+    remote: RoutedTcpStream,
     buffer_size: usize,
+    entry: &crate::request_log::Entry,
 ) -> std::io::Result<()> {
+    let mut remote = entry.meter(remote);
     let parts = upgraded.downcast::<TokioIo<TcpStream>>().map_err(|_| {
         std::io::Error::other("HTTP CONNECT upgrade did not wrap TokioIo<TcpStream>")
     })?;
@@ -514,6 +526,10 @@ async fn handle_forward(
     let policy = pool.context.geo_policy.freeze_routing();
     if GeoTarget::from_host(&destination.host).route(&policy) == crate::geo_direct::GeoRoute::Reject
     {
+        let entry = pool.source.begin();
+        entry.target(&destination.host, destination.port);
+        entry.route("", "", "REJECT", "", "");
+        entry.fail("routing_rejected");
         return error_response(StatusCode::FORBIDDEN, "routing_rejected", false);
     }
     if let Err(message) = prepare_forward_request(&mut request, &destination) {
@@ -592,12 +608,15 @@ fn is_safely_replayable(method: &Method) -> bool {
 }
 
 struct SessionPool {
+    source: crate::request_log::Source,
     context: Arc<HttpContext>,
     idle: Mutex<Vec<PoolEntry>>,
     permits: Arc<Semaphore>,
 }
 
 struct PoolEntry {
+    #[cfg(target_os = "macos")]
+    mesh: bool,
     authority: String,
     routing_revision: u64,
     tunnel_epoch: Option<u32>,
@@ -609,6 +628,7 @@ struct PoolEntry {
 impl SessionPool {
     fn new(context: Arc<HttpContext>) -> Self {
         Self {
+            source: crate::request_log::Source::default(),
             context,
             idle: Mutex::new(Vec::new()),
             permits: Arc::new(Semaphore::new(MAX_SESSION_CONNECTIONS)),
@@ -694,6 +714,12 @@ impl SessionPool {
         {
             return Err(PoolError::Rejected);
         }
+        #[cfg(target_os = "macos")]
+        let force_new = force_new
+            || !matches!(
+                crate::geo_direct::mesh::route(policy, GeoTarget::from_host(&destination.host)),
+                crate::geo_direct::mesh::Route::Existing
+            );
         {
             let mut idle = self.idle.lock().await;
             prune_idle(&mut idle, &self.context.geo_policy);
@@ -716,41 +742,55 @@ impl SessionPool {
             .misses
             .fetch_add(1, Ordering::Relaxed);
 
+        // A reused HTTP/1 connection retains its meter until Hyper closes it.
+        // Count the wire bytes once per upstream, including pipelined data.
+        let entry = self.source.begin();
+        entry.target(&destination.host, destination.port);
         let permit = Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
+            entry.fail("pool_busy");
             self.context
                 .performance
                 .busy_rejections
                 .fetch_add(1, Ordering::Relaxed);
             PoolError::Busy
         })?;
-        let remote =
-            connect_remote_with_policy(&self.context, policy, &destination.host, destination.port)
-                .await
-                .map_err(|error| match error {
-                    RemoteConnectError::Rejected => PoolError::Rejected,
-                    RemoteConnectError::BudgetExhausted => PoolError::Busy,
-                    RemoteConnectError::Failed(message) => PoolError::Upstream(message),
-                })?;
+        let remote = connect_remote_with_policy(&self.context, policy, &destination, &entry)
+            .await
+            .map_err(|error| match error {
+                RemoteConnectError::Rejected => PoolError::Rejected,
+                RemoteConnectError::BudgetExhausted => PoolError::Busy,
+                RemoteConnectError::Failed(message) => PoolError::Upstream(message),
+            })?;
+        #[cfg(target_os = "macos")]
+        let mesh = matches!(&remote, RoutedTcpStream::Mesh(_));
         let tunnel_epoch = matches!(&remote, RoutedTcpStream::Tunnel(_))
             .then(|| self.context.health.borrow().reconnect_count());
         let (sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(HTTP_IO_BUFFER_SIZE)
-            .handshake::<_, ProxyBody>(TokioIo::new(remote))
+            .handshake::<_, ProxyBody>(TokioIo::new(entry.meter(remote)))
             .await
-            .map_err(|error| PoolError::Upstream(error.to_string()))?;
+            .map_err(|error| {
+                entry.fail("handshake_failed");
+                PoolError::Upstream(error.to_string())
+            })?;
         let cancellation = self.context.cancellation.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = cancellation.cancelled() => {}
-                result = connection => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "pooled HTTP upstream connection ended");
+            let result = entry
+                .run(async {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => Ok(()),
+                        result = connection => result,
                     }
-                }
+                })
+                .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "pooled HTTP upstream connection ended");
             }
         });
         Ok((
             PoolEntry {
+                #[cfg(target_os = "macos")]
+                mesh,
                 authority: destination.authority,
                 routing_revision,
                 tunnel_epoch,
@@ -763,6 +803,10 @@ impl SessionPool {
     }
 
     async fn release(&self, mut entry: PoolEntry) {
+        #[cfg(target_os = "macos")]
+        if entry.mesh {
+            return;
+        }
         if entry.sender.is_closed()
             || !self
                 .context
@@ -917,7 +961,7 @@ fn prepare_forward_request(
     Ok(())
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let connection_tokens = headers
         .get_all(CONNECTION)
         .iter()
@@ -949,20 +993,32 @@ enum RemoteConnectError {
     Failed(String),
 }
 
-async fn connect_remote(
+async fn connect_remote_with_policy(
     context: &HttpContext,
-    host: &str,
-    port: u16,
+    policy: &GeoDirectPolicy,
+    destination: &Destination,
+    entry: &crate::request_log::Entry,
 ) -> Result<RoutedTcpStream, RemoteConnectError> {
-    let policy = context.geo_policy.freeze_routing();
-    connect_remote_with_policy(context, &policy, host, port).await
+    let result = tokio::select! {
+        biased;
+        _ = entry.cancelled() => return Err(RemoteConnectError::Failed("cancelled".into())),
+        result = dial_remote(context, policy, &destination.host, destination.port, entry) => result,
+    };
+    match &result {
+        Ok(_) => entry.opened(),
+        Err(RemoteConnectError::Rejected) => entry.fail("routing_rejected"),
+        Err(RemoteConnectError::BudgetExhausted) => entry.fail("budget_exhausted"),
+        Err(RemoteConnectError::Failed(_)) => entry.fail("dial_failed"),
+    }
+    result
 }
 
-async fn connect_remote_with_policy(
+async fn dial_remote(
     context: &HttpContext,
     policy: &GeoDirectPolicy,
     host: &str,
     port: u16,
+    entry: &crate::request_log::Entry,
 ) -> Result<RoutedTcpStream, RemoteConnectError> {
     // DNS response filtering must use the same immutable routing revision as
     // route selection and the pool entry, even if resolution waits for recovery.
@@ -971,11 +1027,12 @@ async fn connect_remote_with_policy(
         .clone()
         .with_routing(Arc::new(policy.clone()));
     let resolver = &resolver;
-    connect_routed(
+    connect_routed_logged(
         policy,
         context.protector.as_ref(),
         Arc::clone(&context.counters),
         (GeoTarget::from_host(host), port, Some(resolver)),
+        Some((entry, context.edge_resolved)),
         (
             |reason| RemoteConnectError::Failed(reason.to_owned()),
             || RemoteConnectError::Rejected,
@@ -1746,6 +1803,33 @@ mod tests {
             .unwrap();
         assert_eq!(&payload, b"WORLD");
 
+        let journal: serde_json::Value =
+            serde_json::from_str(&crate::request_log::query(0, "", false)).unwrap();
+        let peer = client.local_addr().unwrap().port();
+        let row = journal["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["entry"] == proxy_addr.port() && r["peer"] == peer)
+            .unwrap();
+        assert_eq!(row["host"], "10.0.0.2");
+        assert_eq!(row["port"], 8080);
+        assert_eq!(row["up"], 5);
+        assert_eq!(row["down"], 5);
+        assert_eq!(row["state"], "active");
+        let close: serde_json::Value = serde_json::from_str(&crate::request_log::query(
+            0,
+            row["id"].as_str().unwrap(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(close["accepted"], true);
+        let mut byte = [0];
+        let end = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .expect("journal cancellation must terminate the HTTP relay");
+        assert_eq!(end.unwrap(), 0);
+
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), origin)
             .await
@@ -1811,6 +1895,20 @@ mod tests {
             String::from_utf8_lossy(&buf[..header_end.min(buf.len())])
         );
         assert_eq!(&buf[header_end..], payload.as_ref());
+        let journal: serde_json::Value =
+            serde_json::from_str(&crate::request_log::query(0, "", false)).unwrap();
+        let peer = client.local_addr().unwrap().port();
+        let row = journal["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["entry"] == proxy_addr.port() && r["peer"] == peer)
+            .unwrap();
+        assert_eq!(row["host"], "10.0.0.2");
+        assert!(!row.to_string().contains("/large"));
+        // Count upstream HTTP wire bytes once, allowing space for response headers.
+        let bytes = row["down"].as_u64().unwrap() as usize;
+        assert!((BODY_LEN..BODY_LEN + 1024).contains(&bytes));
 
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), origin)

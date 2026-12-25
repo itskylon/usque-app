@@ -439,6 +439,8 @@ impl<'a> GeoTarget<'a> {
 /// A TCP stream connected either through the userspace tunnel or directly on
 /// the protected physical network.
 pub(crate) enum RoutedTcpStream {
+    #[cfg(target_os = "macos")]
+    Mesh(tokio::net::UnixStream),
     Tunnel(TunnelTcpStream),
     Direct {
         stream: TcpStream,
@@ -450,6 +452,8 @@ pub(crate) enum RoutedTcpStream {
 impl RoutedTcpStream {
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(_) => Ok(SocketAddr::from(([0, 0, 0, 0], 0))),
             Self::Tunnel(stream) => stream.local_addr(),
             Self::Direct { stream, .. } => stream.local_addr(),
         }
@@ -463,6 +467,8 @@ impl AsyncRead for RoutedTcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => Pin::new(stream).poll_read(cx, buf),
             Self::Tunnel(stream) => Pin::new(stream).poll_read(cx, buf),
             Self::Direct {
                 stream, counters, ..
@@ -485,6 +491,8 @@ impl AsyncWrite for RoutedTcpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => Pin::new(stream).poll_write(cx, buf),
             Self::Tunnel(stream) => Pin::new(stream).poll_write(cx, buf),
             Self::Direct {
                 stream, counters, ..
@@ -500,6 +508,8 @@ impl AsyncWrite for RoutedTcpStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => Pin::new(stream).poll_flush(cx),
             Self::Tunnel(stream) => Pin::new(stream).poll_flush(cx),
             Self::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
         }
@@ -507,6 +517,8 @@ impl AsyncWrite for RoutedTcpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Tunnel(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Direct { stream, .. } => Pin::new(stream).poll_shutdown(cx),
         }
@@ -514,6 +526,8 @@ impl AsyncWrite for RoutedTcpStream {
 
     fn is_write_vectored(&self) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => stream.is_write_vectored(),
             Self::Tunnel(stream) => stream.is_write_vectored(),
             Self::Direct { stream, .. } => stream.is_write_vectored(),
         }
@@ -525,6 +539,8 @@ impl AsyncWrite for RoutedTcpStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(target_os = "macos")]
+            Self::Mesh(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
             Self::Tunnel(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
             Self::Direct {
                 stream, counters, ..
@@ -646,6 +662,7 @@ pub(crate) async fn resolve_routing_host(
         .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 pub(crate) async fn connect_routed<E, F, Fut>(
     policy: &GeoDirectPolicy,
     protector: &dyn SocketProtector,
@@ -658,12 +675,102 @@ where
     F: FnOnce(Option<Vec<IpAddr>>) -> Fut,
     Fut: Future<Output = Result<TunnelTcpStream, E>>,
 {
+    connect_routed_logged(
+        policy,
+        protector,
+        counters,
+        destination,
+        None,
+        failures,
+        tunnel,
+    )
+    .await
+}
+
+pub(crate) async fn connect_routed_logged<E, F, Fut>(
+    policy: &GeoDirectPolicy,
+    protector: &dyn SocketProtector,
+    counters: Arc<TrafficCounters>,
+    destination: (GeoTarget<'_>, u16, Option<&crate::dns::Resolver>),
+    observer: Option<(&crate::request_log::Entry, bool)>,
+    failures: (impl FnOnce(&'static str) -> E, impl Fn() -> E),
+    tunnel: F,
+) -> Result<RoutedTcpStream, E>
+where
+    F: FnOnce(Option<Vec<IpAddr>>) -> Fut,
+    Fut: Future<Output = Result<TunnelTcpStream, E>>,
+{
     let frozen = policy.freeze_routing();
     let policy = &frozen;
     let (target, port, resolver) = destination;
     let (direct_failure, rejected) = failures;
+    // Only report the selected branch. Looking up company or mesh policy again
+    // after the dial could read a newer revision than the one that was used.
+    let rule = match target {
+        GeoTarget::Host(host) if policy.custom_host(host).is_some() => "DOMAIN-SUFFIX",
+        GeoTarget::Ip(ip) if policy.custom_ip(ip).is_some() => "IP-CIDR",
+        _ => "",
+    };
+    let record = |rule: &str, group: &str, exit: &str, dns: &str| {
+        if let Some((entry, _)) = observer {
+            let dns = if matches!(target, GeoTarget::Ip(_)) {
+                ""
+            } else {
+                dns
+            };
+            entry.route(rule, group, exit, exit, dns);
+        }
+    };
+    let direct_dns = || {
+        use crate::encrypted_dns::DirectDnsResolver;
+        match protector.direct_dns_resolver().as_deref() {
+            Some(DirectDnsResolver::Doh(_)) => "DoH",
+            Some(DirectDnsResolver::Dot(_)) => "DoT",
+            _ => "Direct DNS",
+        }
+    };
+    let resolver_dns = || resolver.map_or("", |r| r.resolution_label());
+    let via_warp = |addresses: Option<Vec<IpAddr>>, rule: &str, group: &str, resolved_dns: &str| {
+        let dns = if addresses.is_some() {
+            resolved_dns
+        } else if observer.is_some_and(|(_, edge)| edge) {
+            "WARP Edge"
+        } else {
+            resolver_dns()
+        };
+        record(rule, group, "WARP", dns);
+        tunnel(addresses)
+    };
     if target.route(policy) == GeoRoute::Reject {
+        record(rule, "", "REJECT", "");
         return Err(rejected());
+    }
+    #[cfg(target_os = "macos")]
+    match mesh::company_route(target) {
+        Ok(true) => {
+            return via_warp(None, "Company", "KNGROUP", "")
+                .await
+                .map(RoutedTcpStream::Tunnel);
+        }
+        Ok(false) => {}
+        Err(_) => return Err(rejected()),
+    }
+    #[cfg(target_os = "macos")]
+    match mesh::route(policy, target) {
+        mesh::Route::Existing => {}
+        mesh::Route::Warp => {
+            return via_warp(None, rule, "", "")
+                .await
+                .map(RoutedTcpStream::Tunnel);
+        }
+        mesh::Route::Unavailable => return Err(direct_failure("Tailscale routes unavailable")),
+        mesh::Route::Device(path, ip) => {
+            record("Tailscale", "", "TAILSCALE", "");
+            return mesh::dial(&path, target, ip, port)
+                .await
+                .map(RoutedTcpStream::Mesh)
+                .map_err(|_| direct_failure("Tailscale device unavailable"));
+        }
     }
     if policy.has_ip_rules()
         && let GeoTarget::Host(host) = target
@@ -680,6 +787,11 @@ where
                 }
                 Err(_) => return Err(direct_failure("encrypted_direct_dns_failed")),
             };
+        let dns = if !tunnel_only && policy.route_host(host) == GeoRoute::Direct {
+            direct_dns()
+        } else {
+            resolver_dns()
+        };
         let mut allowed = Vec::new();
         let mut unavailable = false;
         let addresses = addresses
@@ -705,6 +817,7 @@ where
                     if let Ok((stream, lease)) =
                         connect_direct_ip(protector, SocketAddr::new(ip, port)).await
                     {
+                        record(rule, "", "DIRECT", dns);
                         return Ok(RoutedTcpStream::Direct {
                             stream,
                             counters,
@@ -726,20 +839,28 @@ where
             }
             return Err(rejected());
         }
-        return tunnel(Some(allowed)).await.map(RoutedTcpStream::Tunnel);
+        return via_warp(Some(allowed), rule, "", dns)
+            .await
+            .map(RoutedTcpStream::Tunnel);
     }
-    connect_with_geo_fallback(policy, protector, target, port, tunnel)
-        .await
-        .and_then(|stream| match stream {
-            DirectFallback::Direct(stream, lease) => Ok(RoutedTcpStream::Direct {
+    connect_with_geo_fallback(policy, protector, target, port, |ips| {
+        let dns = if ips.is_some() { direct_dns() } else { "" };
+        via_warp(ips, rule, "", dns)
+    })
+    .await
+    .and_then(|stream| match stream {
+        DirectFallback::Direct(stream, lease) => {
+            record(rule, "", "DIRECT", direct_dns());
+            Ok(RoutedTcpStream::Direct {
                 stream,
                 counters,
                 _lease: lease,
-            }),
-            DirectFallback::Fallback(stream) => Ok(RoutedTcpStream::Tunnel(stream)),
-            DirectFallback::Failed(reason) => Err(direct_failure(reason)),
-            DirectFallback::Rejected => Err(rejected()),
-        })
+            })
+        }
+        DirectFallback::Fallback(stream) => Ok(RoutedTcpStream::Tunnel(stream)),
+        DirectFallback::Failed(reason) => Err(direct_failure(reason)),
+        DirectFallback::Rejected => Err(rejected()),
+    })
 }
 
 async fn connect_direct(
@@ -1794,3 +1915,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "mesh.rs"]
+pub(crate) mod mesh;

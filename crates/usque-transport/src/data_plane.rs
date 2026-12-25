@@ -23,6 +23,8 @@ use usque_core::vpngate::{
 use usque_core::{DataPlaneMode, L4Snapshot, Profile, TransportFailure};
 
 pub struct DataPlaneRuntime {
+    #[cfg(target_os = "macos")]
+    share: Option<crate::warp_share::Server>,
     endpoint_pool: usque_core::EndpointPool,
     endpoint_preset_tier: Option<usque_core::EndpointPresetTier>,
     inner: RuntimeInner,
@@ -393,6 +395,10 @@ impl DataPlaneRuntime {
         };
         let endpoint_pool = identity.endpoint_pool();
         let endpoint_preset_tier = identity.endpoint_preset_tier().ok();
+        #[cfg(target_os = "macos")]
+        let share_policy = (std::env::var_os("USQUE_WARP_SHARE_SOCKET").is_some()
+            && crate::l4::is_gateway(profile, identity.provider.as_ref()))
+        .then(|| policy.clone());
         let inner = match profile.data_plane {
             DataPlaneMode::ConnectIp => RuntimeInner::ConnectIp(Box::new(
                 MasqueRuntime::start_with_geo_policy_and_telemetry(
@@ -407,7 +413,17 @@ impl DataPlaneRuntime {
                 .await?,
             )),
         };
+        #[cfg(target_os = "macos")]
+        let share = share_policy.and_then(|policy| {
+            let network = match &inner {
+                RuntimeInner::ConnectIp(runtime) => runtime.internal_network(),
+                RuntimeInner::L4(runtime) => runtime.internal_network(),
+            };
+            crate::warp_share::Server::start(profile.id, network.for_warp_share(policy)?)
+        });
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            share,
             endpoint_pool,
             endpoint_preset_tier,
             inner,
@@ -1481,6 +1497,8 @@ impl DataPlaneRuntime {
         }
     }
     pub fn cancel_immediately(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.share.take();
         if !self.stopped {
             self.transition_status = self.gate_status();
         }
@@ -2092,6 +2110,8 @@ mod tests {
         .await
         .unwrap();
         let runtime = DataPlaneRuntime {
+            #[cfg(target_os = "macos")]
+            share: None,
             endpoint_pool: usque_core::EndpointPool::WarpPlus,
             endpoint_preset_tier: None,
             inner: RuntimeInner::ConnectIp(Box::new(warp)),

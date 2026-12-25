@@ -37,7 +37,13 @@ impl Evidence for Receipt {
 pub(super) struct SystemProxy<B = NativeBackend> {
     store: SecureStore<Receipt>,
     backend: B,
-    connection: Option<Uuid>,
+    connection: Option<ActiveProxy>,
+}
+// Only a live lease may outlast a WARP disconnect. Never infer this from
+// the port alone or from a durable recovery receipt left by a dead engine.
+struct ActiveProxy {
+    id: Uuid,
+    policy_uid: Option<u32>,
 }
 impl SystemProxy {
     pub fn open() -> io::Result<Self> {
@@ -59,11 +65,18 @@ pub(super) fn lease_id(text: &str) -> Result<Uuid, Failure> {
 }
 impl<B: Backend> SystemProxy<B> {
     pub fn owns(&self, connection: Uuid) -> bool {
-        self.connection == Some(connection)
+        self.connection
+            .as_ref()
+            .is_some_and(|active| active.id == connection)
     }
 
     pub fn active(&self) -> bool {
         self.connection.is_some()
+    }
+    pub fn own_policy_active(&self, owner: Owner) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|active| active.policy_uid == Some(owner.uid))
     }
     pub fn pending(&mut self) -> bool {
         self.connection.is_none() && !matches!(self.store.load(), Ok(None))
@@ -79,7 +92,10 @@ impl<B: Backend> SystemProxy<B> {
         let addr = request.loopback_ip.parse().map_err(|_| Failure::Protocol)?;
         let port = u16::try_from(request.port).map_err(|_| Failure::Protocol)?;
         let listener = SocketAddr::new(addr, port);
-        if !listener.ip().is_loopback() || port == 0 {
+        if !listener.ip().is_loopback()
+            || port == 0
+            || (request.policy_listener && listener != SocketAddr::from(([127, 0, 0, 1], 1090)))
+        {
             return Err(Failure::Protocol);
         }
         if self.connection.is_some() {
@@ -88,7 +104,6 @@ impl<B: Backend> SystemProxy<B> {
         if self.store.load().map_err(|_| Failure::Journal)?.is_some() {
             return Err(Failure::RecoveryIncomplete);
         }
-        self.connection = Some(connection);
         let result = self.backend.transaction(false, &mut |services| {
             let journal = Journal::capture(services, listener)?;
             let patches = journal.apply_patches();
@@ -104,7 +119,6 @@ impl<B: Backend> SystemProxy<B> {
             Ok(patches)
         });
         if let Err(error) = result {
-            self.connection = None;
             self.restore()?;
             return Err(match error {
                 Error::NoServices => Failure::ProxyNoService,
@@ -113,6 +127,10 @@ impl<B: Backend> SystemProxy<B> {
                 _ => Failure::Io,
             });
         }
+        self.connection = Some(ActiveProxy {
+            id: connection,
+            policy_uid: request.policy_listener.then_some(owner.uid),
+        });
         Ok(())
     }
 
@@ -135,6 +153,11 @@ impl<B: Backend> SystemProxy<B> {
         }
         if self.connection.is_some() && (!self.owns(connection) || lease.is_none()) {
             return Err(Failure::Busy);
+        }
+        // Keep the stream owner for retry, but a failed restore cannot count
+        // as a healthy independent policy lease for WARP disconnect.
+        if let Some(active) = &mut self.connection {
+            active.policy_uid = None;
         }
         self.restore()?;
         self.connection = None;

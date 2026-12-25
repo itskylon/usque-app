@@ -39,7 +39,18 @@ import Foundation
     }
 
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--mcp" { MCPStdio.run(); return }
+        try await PolicyRegistryChecks.run()
+        try checkMeshSSH()
+        try checkMeshShare()
+        try PolicyFeedChecks.run()
+        try PolicyImportChecks.run()
+        try PolicyResolverChecks.run()
+        try await PolicyCenterChecks.run()
+        try await PolicyModeChecks.run()
+        try await PolicyMCPChecks.run(store: Store(host: TestHost(socket: "/nonexistent")))
         try checkL4Timings()
+        try await checkEndpointPages()
         let stats = Wire().setting(4, 512).setting(5, 1536)
         let snapshot = Wire().setting(1, 5).setting(6, stats)
         precondition(Session(raw: snapshot).tunnelMode == nil)
@@ -102,6 +113,10 @@ import Foundation
         let engine = Engine(socketPath: socket)
         let store = Store()
         store.engine = engine
+        try await store.requests.refresh()
+        try await store.requests.clear()
+        precondition(store.requests.rows.isEmpty)
+        print("PASS isolated engine journal RPC and clear")
         store.caps = try await engine.call(24).message(15) ?? Wire()
         store.session = Session(raw: try await engine.call(10).message(11) ?? Wire())
         store.catalog = try await engine.call(11,Wire().setting(1,1)).message(12) ?? Wire()
@@ -129,6 +144,7 @@ import Foundation
             precondition(!store.busy)
             print("PASS stale recovery and idle action guard")
         }
+        try await checkEndpointEngine(engine, directory: path)
         let active = store.accountID
         let usage = try await TrafficReport.load(engine: engine, profile: active, period: .week)
         precondition(usage.bytes == nil)
@@ -178,6 +194,7 @@ import Foundation
         guard result.message(13)?.strings(1) == ["[::1]:1088","127.0.0.1:1088"],
               result.message(13)?.int(90) == 35 else { throw EngineError.invalidResponse }
         print("PASS dual-stack listener and unknown fields")
+        try await PolicyEngineMCPChecks.run(store: store, directory: path)
         // Move only our isolated endpoint to simulate losing the borrowed engine.
         let host = TestHost(socket: socket)
         let observer = Store(host: host)
@@ -191,6 +208,93 @@ import Foundation
         guard observer.ready, isIdle(observer.session), host.starts == 2 else { throw EngineError.unavailable }
         try await observer.stop()
         print("PASS engine handover without connecting")
+    }
+
+    static func checkEndpointPages() async throws {
+        let first = """
+        {"catalog_revision":"v1","active_account_id":"acct","active_account_tier":"zero_trust",
+         "active_subscription_id":"a","active_endpoint_id":"old","refreshing_subscription_ids":["a"],
+         "apply_status":"deferred","next_offset":1,"subscriptions":[
+          {"id":"a","name":"A","revision":"ra","url":"https://example.invalid/a","account_tier":"zero_trust",
+           "auto_refresh":"daily","last_refreshed_at_unix_ms":1701234001000,"skipped_line_count":2,
+           "selected_endpoint_id":"old","retained_missing_endpoint":{"id":"old","port":443,"note":"removed",
+            "host":{"kind":"domain","value":"example.invalid"},"pinned":false},
+           "endpoints":[{"id":"e","host":{"kind":"ipv6","value":"2606:4700::1"},"pinned":true}]}]}
+        """
+        let last = """
+        {"catalog_revision":"v1","next_offset":null,"subscriptions":[
+          {"id":"b","name":"B","revision":"rb","url":"https://example.invalid/b","account_tier":"plus",
+           "auto_refresh":"weekly","skipped_line_count":0,"endpoints":[]}]}
+        """
+        var calls = 0
+        let catalog = try await EndpointCatalog.run(.list) { request in
+            calls += 1
+            let data = Data(request.string(1).utf8)
+            let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if calls == 1 {
+                precondition(fields?["action"] as? String == "list")
+            } else {
+                precondition(fields?["action"] as? String == "list_page" && fields?["offset"] as? Int == 1)
+                precondition(fields?["catalog_revision"] as? String == "v1")
+            }
+            return Wire().setting(30, Wire().setting(1, calls == 1 ? first : last))
+        }
+        precondition(calls == 2 && catalog.subscriptions.map(\.id) == ["a", "b"])
+        precondition(catalog.activeAccountTier == .zeroTrust && catalog.applyStatus == "deferred")
+        precondition(catalog.activeEndpointID == "old" && catalog.refreshingIDs == ["a"])
+        let source = catalog.subscriptions[0]
+        let endpoint = source.endpoints[0]
+        precondition(source.retainedMissingEndpoint?.port == 443 && source.lastRefreshed?.timeIntervalSince1970 == 1701234001)
+        precondition(endpoint.pinned && endpoint.note.isEmpty && endpoint.port == nil && endpoint.host == "2606:4700::1")
+        do {
+            _ = try await EndpointCatalog.run(.select(source, endpoint, acknowledged: false)) { _ in
+                preconditionFailure("Unconfirmed Zero Trust selection reached the engine")
+            }
+            preconditionFailure("Unconfirmed Zero Trust selection succeeded")
+        } catch EngineError.rejected("SUBSCRIPTION_ZT_RISK_REQUIRED") {}
+        calls = 0
+        do {
+            _ = try await EndpointCatalog.run(.delete(source)) { _ in
+                calls += 1
+                let json = calls == 1 ? first : last.replacingOccurrences(of: "v1", with: "v2")
+                return Wire().setting(30, Wire().setting(1, json))
+            }
+            preconditionFailure("Combined pages from different revisions")
+        } catch EngineError.rejected("SUBSCRIPTION_STALE_REVISION") { precondition(calls == 2) }
+        print("PASS WARP subscription pagination, retained endpoint, stale revisions and Zero Trust confirmation")
+    }
+
+    static func checkEndpointEngine(_ engine: Engine, directory: URL) async throws {
+        let initial = try await EndpointCatalog.run(.list, on: engine)
+        precondition(initial.subscriptions.isEmpty && initial.activeSubscriptionID == nil)
+        do {
+            _ = try await EndpointCatalog.run(.add(name: "Invalid", url: "http://example.invalid/",
+                                                   tier: .free, refresh: .off), on: engine)
+            preconditionFailure("Accepted non-HTTPS subscription")
+        } catch EngineError.rejected("SUBSCRIPTION_INVALID_URL") {}
+
+        // Seed only the temporary profile, with auto-refresh off. No endpoint is contacted.
+        let fixture = """
+        {"version":1,"subscriptions":[{"id":"\(UUID().uuidString)","revision":"\(UUID().uuidString)",
+         "name":"Fixture","url":"https://example.invalid/","account_tier":"zero_trust","auto_refresh":"off",
+         "endpoints":[{"id":"v4:1.1.1.1:443","host":{"kind":"ipv4","value":"1.1.1.1"},"port":443}]}]}
+        """
+        try Data(fixture.utf8).write(to: directory.appendingPathComponent("endpoint_subscriptions.json"), options: .atomic)
+        let loaded = try await EndpointCatalog.run(.list, on: engine)
+        guard let source = loaded.subscriptions.first, let endpoint = source.endpoints.first,
+              !endpoint.pinned else { throw EngineError.invalidResponse }
+        let pinned = try await EndpointCatalog.run(.pin(source, endpoint, true), on: engine)
+        let saved = try await EndpointCatalog.run(.list, on: engine)
+        guard let current = saved.subscriptions.first, current.revision != source.revision,
+              current.endpoints.first?.pinned == true, saved.subscriptions == pinned.subscriptions,
+              saved.activeSubscriptionID == nil else { throw EngineError.invalidResponse }
+        do {
+            _ = try await EndpointCatalog.run(.delete(source), on: engine)
+            preconditionFailure("Deleted a subscription using a stale revision")
+        } catch EngineError.rejected("SUBSCRIPTION_STALE_REVISION") {}
+        let deleted = try await EndpointCatalog.run(.delete(current), on: engine)
+        precondition(deleted.subscriptions.isEmpty)
+        print("PASS isolated WARP subscription list, HTTPS validation, persistent pin and revision-safe deletion")
     }
 
     static func checkTunnelModes(_ store: Store) async throws {

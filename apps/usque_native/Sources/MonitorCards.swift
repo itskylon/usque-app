@@ -7,11 +7,11 @@ private struct Schedule: Equatable {
     let sites: [TestSite]
 }
 
-struct MonitorCards: View {
+struct MonitorCards<Details: View>: View {
+    @ObservedObject var store: Store
     @ObservedObject var monitor: NetworkMonitor
-    let session: Session
-    let account: Wire
-    var onPath: ((TestSite) -> Void)?
+    @ViewBuilder let details: () -> Details
+    private var session: Session { store.session }
     @State private var editing = false
     @State private var detail: TestSite?
     private var ports: TunnelPorts { TunnelPorts(session) }
@@ -20,17 +20,21 @@ struct MonitorCards: View {
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            SiteCard(monitor: monitor, editing: $editing, detail: $detail) {
-                monitor.refresh(ports, network: false)
+        VStack(spacing: 14) {
+            OverviewActivity(store: store, monitor: monitor) {
+                NetworkView(monitor: monitor, session: session, account: store.current) {
+                    monitor.refresh(ports, websites: false)
+                }.frame(height: 200)
+            } sites: {
+                SiteCard(monitor: monitor, editing: $editing, detail: $detail) {
+                    monitor.refresh(ports, network: false)
+                }
             }
-            NetworkView(monitor: monitor, session: session, account: account) {
-                monitor.refresh(ports, websites: false)
-            }
+            details()
         }
         .sheet(isPresented: $editing) { ManageSites(monitor: monitor) }
         .sheet(item: $detail) { site in
-            TimingDetails(monitor: monitor, site: site, onPath: session.connected ? onPath : nil)
+            TimingDetails(monitor: monitor, site: site, onPath: session.connected ? { store.showTraffic(site: $0) } : nil)
         }
         #if !UI_CHECK
         .task(id: schedule) {
@@ -47,28 +51,13 @@ struct MonitorCards: View {
 }
 
 private let blue = Color(nsColor: .systemBlue)
-private let mint = Color(red: 0.15, green: 0.86, blue: 0.86)
-
-private struct Surface: ViewModifier {
-    @Environment(\.colorScheme) var scheme
-    let tint: Color
-    func body(content: Content) -> some View {
-        let box = RoundedRectangle(cornerRadius: 17, style: .continuous)
-        let colors: [Color] = scheme == .dark ? [tint, Color(red: 0.123, green: 0.135, blue: 0.164)] : [.white, .white]
-        return content.padding(.horizontal, 21).padding(.vertical, 18)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing), in: box)
-            .overlay(box.stroke(.primary.opacity(0.10)))
-    }
-}
-
 private struct CardHeading<Actions: View>: View {
     let title: String
     let badge: String
     @ViewBuilder var actions: () -> Actions
     var body: some View {
         HStack(spacing: 9) {
-            Text(title).font(.system(size: 17, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
             if !badge.isEmpty {
                 Text(badge).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     .padding(.horizontal, 7).padding(.vertical, 3)
@@ -170,7 +159,7 @@ private struct SiteCard: View {
                     }
                 }.frame(height: 18).padding(.trailing, 80)
             }
-        }.modifier(Surface(tint: Color(red: 0.167, green: 0.16, blue: 0.213)))
+        }.modifier(OverviewSurface())
     }
 
     private var rows: some View {
@@ -233,7 +222,7 @@ private struct SiteRow: View {
                         .foregroundColor(timing?.failure == nil ? .secondary : .red)
                 }
             }.lineLimit(1).minimumScaleFactor(0.68).frame(width: 68, alignment: .trailing)
-        }.frame(height: 45).contentShape(Rectangle())
+        }.frame(height: 54).contentShape(Rectangle())
     }
 }
 
@@ -243,85 +232,34 @@ private struct NetworkView: View {
     let account: Wire
     let refresh: () -> Void
     private var link: LocalNetwork { monitor.local }
-    private func field(_ name: String, _ value: String, _ symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-            HStack(spacing: 7) {
-                Image(systemName: symbol).font(.system(size: 14, weight: .medium)).foregroundColor(blue)
-                Text(value).font(.system(size: 18, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.72).help(value)
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func details(_ name: String, _ value: String) -> some View {
+    private func row(_ title: String, _ value: String) -> some View {
         HStack(spacing: 8) {
-            Text(name).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize()
-            Text(value).font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.84).truncationMode(.middle).help(value).textSelection(.enabled)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 2)
+            Text(value).fontWeight(.medium).monospacedDigit().truncationMode(.middle)
+                .help(value).textSelection(.enabled)
+        }.font(.system(size: 12)).lineLimit(1).minimumScaleFactor(0.8)
     }
 
     var body: some View {
-        let quality = session.tunnelQuality
+        let dns = SessionDNS(session: session, account: account)
         VStack(alignment: .leading, spacing: 0) {
             CardHeading(title: L("网络环境"), badge: link.ip.map { $0.contains(":") ? "IPv6" : "IPv4" } ?? "") {
                 Refresh(active: monitor.checking, action: refresh)
             }
             Spacer()
-            HStack(spacing: 22) {
-                if link.kind == "wifi" {
-                    field(L("无线网络"), link.ssid ?? L("未获取网络名称"), "wifi")
-                } else {
-                    field(L("网络接口"), link.kind == "ethernet" ? L("有线网络") : L("未知"), "network")
-                }
-                field(L("出站模式"), session.outboundMode, "arrow.triangle.branch")
-            }
+            row(L("网络接口"), link.kind == "wifi" ? link.ssid ?? L("无线网络") : link.kind == "ethernet" ? L("有线网络") : L("未知"))
             Spacer()
-            ZStack {
-                Capsule().fill(LinearGradient(colors: [mint, blue, .blue], startPoint: .leading, endPoint: .trailing))
-                    .frame(height: 3).padding(.horizontal, 9).opacity(link.ip == nil ? 0.2 : 1)
-                HStack {
-                    Circle().fill(.primary).frame(width: 13, height: 13)
-                    Spacer()
-                    node(link.gatewayMS != nil ? mint : .secondary)
-                    Spacer()
-                    node(monitor.internet?.ttfbMS != nil ? blue : .secondary)
-                }.padding(.horizontal, 2)
-            }
-            HStack(spacing: 7) {
-                Text(L("本机")).frame(maxWidth: .infinity, alignment: .leading)
-                measurement(L("网关"), ms(link.gatewayMS))
-                measurement(L("外网"), monitor.internet?.failure ?? ms(monitor.internet?.ttfbMS))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(L("通过系统网络测量 www.cloudflare.com 的首字节耗时。"))
-            }.font(.system(size: 13, weight: .medium)).lineLimit(1).minimumScaleFactor(0.74).padding(.top, 8)
+            row(L("本机 IP"), link.ip ?? "—")
+            Spacer()
+            row(L("网关"), [link.gateway, link.gatewayMS.map { ms($0) }].compactMap { $0 }.joined(separator: "  ·  ").orDash)
+            Spacer()
+            row(L("外网"), monitor.internet?.failure ?? ms(monitor.internet?.ttfbMS))
+                .help(L("通过系统网络测量 www.cloudflare.com 的首字节耗时。"))
             Spacer()
             Divider()
             Spacer()
-            HStack(spacing: 22) {
-                details(L("本机 IP"), link.ip ?? "—")
-                details(L("网关"), link.gateway ?? "—")
-            }
-            Spacer().frame(height: 9)
-            HStack(spacing: 22) {
-                details(L("WARP 隧道 RTT"), quality.rtt.map { "\($0) ms" } ?? "—")
-                details(L("丢包率"), quality.loss.map { String(format: "%.2f%%", $0) } ?? "—")
-                    .help(L("隧道没有有效的发包样本时显示破折号。"))
-            }
-            Spacer()
-            Divider()
-            Spacer().frame(height: 12)
-            let dns = SessionDNS(session: session, account: account)
             DNSRow(dns: dns, connected: session.connected).id(dns)
-        }.modifier(Surface(tint: Color(red: 0.13, green: 0.18, blue: 0.226)))
-    }
-
-    private func node(_ tint: Color) -> some View {
-        Circle().fill(Color(nsColor: .windowBackgroundColor)).overlay(Circle().stroke(tint, lineWidth: 3))
-            .frame(width: 13, height: 13)
-    }
-
-    private func measurement(_ label: String, _ value: String) -> some View {
-        Text(label + "  ").foregroundColor(.secondary) + Text(value).fontWeight(.semibold)
+        }.modifier(OverviewSurface())
     }
 }

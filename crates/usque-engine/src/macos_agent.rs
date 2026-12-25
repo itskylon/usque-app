@@ -270,6 +270,14 @@ impl MacAgentClient {
 fn builds_allow_tun(status: &p::MacosPlatformStatus) -> bool {
     (RELEASE_APPROVED && status.release_approved) || (TEST_TUN_ENABLED && status.test_tun_enabled)
 }
+// A previous 0.4.0 Agent can manage the Engine's original proxy but cannot
+// distinguish the independent rules listener during WARP disconnect.
+pub(crate) fn proxy_capability(status: &p::MacosPlatformStatus) -> bool {
+    status.system_proxy_supported
+        && status.policy_proxy_supported
+        && !status.system_proxy_recovery_pending
+}
+
 pub fn capability(status: &p::MacosPlatformStatus) -> bool {
     builds_allow_tun(status)
         && status.protocol_version == PROTOCOL_VERSION
@@ -336,7 +344,7 @@ async fn recover_explicit(
             }
             continue;
         }
-        if clean(&status) {
+        if warp_clean(&status) {
             return Ok(());
         }
         if status.system_proxy_active && status.fence.is_none() {
@@ -419,8 +427,22 @@ pub async fn disconnect_retained(fence: p::MacosFence) -> io::Result<()> {
     recover_explicit(&MacAgentClient::connect().await?, Some(&fence)).await
 }
 fn clean(status: &p::MacosPlatformStatus) -> bool {
+    !status.system_proxy_active && !status.own_policy_proxy_active && network_recovered(status)
+}
+
+// A WARP disconnect or status projection need not tear down our independent
+// rule listener. Never use this for a clean-host proof, egress or uninstall.
+fn warp_clean(status: &p::MacosPlatformStatus) -> bool {
+    clean(status)
+        || (status.system_proxy_active
+            && status.system_proxy_supported
+            && status.policy_proxy_supported
+            && status.own_policy_proxy_active
+            && network_recovered(status))
+}
+
+fn network_recovered(status: &p::MacosPlatformStatus) -> bool {
     !status.system_proxy_recovery_pending
-        && !status.system_proxy_active
         && status.phase == p::AgentPhase::Clean as i32
         && !status.recovery_pending
         && !status.protection_retained
@@ -726,7 +748,7 @@ fn project_observation(
     snapshot: &mut usque_core::ConnectionSnapshot,
     status: Option<&p::MacosPlatformStatus>,
 ) {
-    if status.is_some_and(clean) {
+    if status.is_some_and(warp_clean) {
         return;
     }
     // Startup protects the host before it can publish its data plane. A separate
@@ -780,7 +802,7 @@ pub async fn service_status() -> serde_json::Value {
     let result = async { MacAgentClient::connect().await?.status().await }.await;
     match result {
         Ok(status) => {
-            serde_json::json!({"installed": true, "compatible": status.system_proxy_supported && status.test_tun_enabled == TEST_TUN_ENABLED, "systemProxySupported": status.system_proxy_supported, "version": status.agent_version,
+            serde_json::json!({"installed": true, "compatible": status.system_proxy_supported && status.policy_proxy_supported && status.test_tun_enabled == TEST_TUN_ENABLED, "systemProxySupported": status.system_proxy_supported, "policyProxySupported": status.policy_proxy_supported, "version": status.agent_version,
             "architecture": status.architecture, "preflightPassed": status.preflight_passed,
             "recoveryPending": status.recovery_pending || status.system_proxy_recovery_pending, "protectionRetained": status.protection_retained,
             "testTunEnabled": TEST_TUN_ENABLED && status.test_tun_enabled,
@@ -800,6 +822,19 @@ mod request_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_capability_requires_independent_lease_support_and_clean_recovery() {
+        let mut status = p::MacosPlatformStatus {
+            system_proxy_supported: true,
+            ..Default::default()
+        };
+        assert!(!proxy_capability(&status));
+        status.policy_proxy_supported = true;
+        assert!(proxy_capability(&status));
+        status.system_proxy_recovery_pending = true;
+        assert!(!proxy_capability(&status));
+    }
+
     #[test]
     fn quiet_proxy_stream_distinguishes_an_idle_owner_from_agent_exit() {
         let (socket, daemon) = UnixStream::pair().unwrap();
@@ -873,6 +908,73 @@ mod tests {
             self.disconnected.lock().unwrap().push(fence);
             Ok(())
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn only_our_independent_policy_proxy_survives_a_clean_warp_disconnect() {
+        let status = p::MacosPlatformStatus {
+            phase: p::AgentPhase::Clean as i32,
+            system_proxy_active: true,
+            system_proxy_supported: true,
+            policy_proxy_supported: true,
+            own_policy_proxy_active: true,
+            ..Default::default()
+        };
+        let mut fake = FakeRecovery {
+            status: status.clone(),
+            disconnected: Mutex::new(vec![]),
+        };
+        assert!(
+            !clean(&fake.status),
+            "a full cleanup still requires release"
+        );
+        recover_explicit(&fake, None).await.unwrap();
+        let mut snapshot = usque_core::ConnectionSnapshot::default();
+        let phase = snapshot.phase;
+        project_observation(&mut snapshot, Some(&fake.status));
+        assert_eq!(snapshot.phase, phase);
+        assert!(snapshot.error.is_none());
+
+        for unhealthy in [
+            p::MacosPlatformStatus {
+                own_policy_proxy_active: false,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                policy_proxy_supported: false,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                system_proxy_supported: false,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                system_proxy_recovery_pending: true,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                recovery_pending: true,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                failure: p::MacosFailure::Io as i32,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                protection_retained: true,
+                ..status.clone()
+            },
+            p::MacosPlatformStatus {
+                fence: Some(p::MacosFence::default()),
+                ..status
+            },
+        ] {
+            fake.status = unhealthy;
+            assert!(recover_explicit(&fake, None).await.is_err());
+            let mut snapshot = usque_core::ConnectionSnapshot::default();
+            project_observation(&mut snapshot, Some(&fake.status));
+            assert_eq!(snapshot.phase, usque_core::ConnectionPhase::Error);
+        }
+        assert!(fake.disconnected.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn failed_startup_and_failed_resume_disconnect_the_observed_retained_fence() {

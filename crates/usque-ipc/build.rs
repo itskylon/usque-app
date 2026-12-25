@@ -36,6 +36,7 @@ fn main() {
     for field in [
         ".usque.v1.GeoLocation.lat_e5_plus_90",
         ".usque.v1.GeoLocation.lon_e5_plus_180",
+        ".usque.v1.RequestJournalDelta.json",
         ".usque.v1.TrafficHistory.buckets",
         ".usque.v1.SessionSiteProbeRequest.url",
         ".usque.v1.SessionSiteProbe.target_ip",
@@ -46,6 +47,7 @@ fn main() {
         config.field_attribute(field, "#[serde(skip)]");
     }
     config.skip_debug([
+        ".usque.v1.RequestJournalDelta",
         ".usque.v1.TrafficHistory",
         ".usque.v1.SessionSiteProbeRequest",
         ".usque.v1.SessionSiteProbe",

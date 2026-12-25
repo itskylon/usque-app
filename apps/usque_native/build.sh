@@ -33,6 +33,8 @@ if [[ -f "$include/module.modulemap" && -f "$include/bridging.modulemap" ]] &&
     fi
 fi
 flags+=(-sdk "${SDKROOT:-$sdk}")
+bridge=../usque_gui/macos/Runner/AgentMaintenance.swift
+native=(-D USQUE_NATIVE "$bridge")
 # One vector source for GitHub, the Dock and the in-app sidebar.
 make_icon() {
     local icons="$work/AppIcon.iconset" size
@@ -51,7 +53,7 @@ if [[ "${1:-app}" == preview || "${1:-app}" == check ]]; then
 fi
 if [[ "${1:-app}" == preview ]]; then
     make_icon
-    swiftc "${flags[@]}" -j 4 -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
+    swiftc "${flags[@]}" -j 4 "${native[@]}" -D UI_CHECK Sources/*.swift Tests/Render.swift -o "$work/render"
     if [[ "${USQUE_PREVIEW_LANGUAGE:-}" == all ]]; then
         for resource in Resources/*.lproj; do
             lang=$(basename "$resource" .lproj)
@@ -64,36 +66,59 @@ if [[ "${1:-app}" == preview ]]; then
     exit 0
 fi
 
+target="${CARGO_TARGET_DIR:-$PWD/../../target}"
+export MACOSX_DEPLOYMENT_TARGET=13.0
+# Stripping build-time proc macros can leave a misaligned LINKEDIT pool on
+# newer macOS. Keep the normal release strip setting for shipped binaries.
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP="${CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP:-none}"
+packages=(-p usque-policy)
+if [[ -z "${USQUE_APP:-}" ]]; then packages+=(-p usque-engine -p usque-agent); fi
+cargo build --locked --release --target aarch64-apple-darwin --target-dir "$target" "${packages[@]}"
+cp "$target/aarch64-apple-darwin/release/usque-policy" "$work/usque-policy"
+codesign --force --timestamp=none --sign - "$work/usque-policy"
+
 if [[ -n "${USQUE_APP:-}" ]]; then
     src="$USQUE_APP/Contents"
 else
     src="$work/native"
-    target="${CARGO_TARGET_DIR:-$PWD/../../target}"
-    export MACOSX_DEPLOYMENT_TARGET=13.0
-    # Stripping build-time proc macros can leave a misaligned LINKEDIT pool on
-    # newer macOS. Keep the normal release strip setting for shipped binaries.
-    export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP="${CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP:-none}"
-    cargo build --locked --release --target aarch64-apple-darwin --target-dir "$target" \
-        -p usque-engine -p usque-agent
     mkdir -p "$src/MacOS" "$src/Helpers"
     for part in MacOS/usque-engine Helpers/usque-agent; do
         cp "$target/aarch64-apple-darwin/release/${part##*/}" "$src/$part"
-        codesign --force --timestamp=none --sign - "$src/$part"
+        codesign --force --options runtime --timestamp=none --sign - "$src/$part"
     done
 fi
 for part in MacOS/usque-engine Helpers/usque-agent; do
     lipo "$src/$part" -verify_arch arm64
     codesign --verify --strict "$src/$part"
+    # The macOS maintenance helper verifies both binaries before replacing the service.
+    # Never silently strip a supplied app's signing identity to add this flag.
+    signing=$(codesign -dv --verbose=4 "$src/$part" 2>&1)
+    if ! grep -Eq 'CodeDirectory .*flags=.*[(,]runtime[,)]' <<<"$signing"; then
+        echo "$part lacks Hardened Runtime. Build without USQUE_APP or use a hardened bundle." >&2
+        exit 1
+    fi
 done
 
+# Version 0.4.0 also shipped before the embedded policy service existed.
+# Never pair this UI with an older engine through the USQUE_APP shortcut.
+if ! "$src/MacOS/usque-engine" --macos-agent-build-info | grep -q '"policy_proxy":true'; then
+    echo "Missing Agent-backed policy listener. Rebuild without USQUE_APP." >&2
+    exit 1
+fi
+
+mesh_tags=ts_omit_logtail,ts_omit_taildrop,ts_omit_ssh,ts_omit_serve,ts_omit_webclient,ts_omit_clientupdate
 if [[ "${1:-app}" == check ]]; then
-    swiftc "${flags[@]}" -warnings-as-errors -typecheck Sources/*.swift
+    (cd mesh && go test -mod=readonly -tags "$mesh_tags" ./...)
+    cargo test --locked -p usque-policy --target-dir "$target"
+    swiftc "${flags[@]}" -j 4 "${native[@]}" -warnings-as-errors -typecheck Sources/*.swift
+    swiftc "${flags[@]}" -warnings-as-errors ../../tool/macos-agent/{Maintenance,Tests}.swift -o "$work/maintenance-tests"
+    "$work/maintenance-tests"
     files=()
     for file in Sources/*.swift; do
         [[ "$file" == Sources/App.swift ]] || files+=("$file")
     done
-    swiftc "${flags[@]}" -j 4 "${files[@]}" Tests/Integration.swift Tests/Languages.swift Tests/MonitorChecks.swift \
-        Tests/TrafficHistoryChecks.swift Tests/RouteChecks.swift Tests/OriginChecks.swift -o "$work/integration"
+    swiftc "${flags[@]}" -j 4 "${native[@]}" -D INTEGRATION "${files[@]}" Tests/Integration.swift Tests/Languages.swift Tests/MonitorChecks.swift \
+        Tests/TrafficHistoryChecks.swift Tests/RouteChecks.swift Tests/OriginChecks.swift Tests/MeshChecks.swift Tests/Policy*Checks.swift -o "$work/integration"
     "$work/integration" "$src/MacOS/usque-engine"
     if [[ -n "${USQUE_READ_ONLY_SOCKET:-}" ]]; then
         swiftc "${flags[@]}" Sources/{Engine,Wire,Localization}.swift Tests/Smoke.swift -o "$work/smoke"
@@ -107,13 +132,34 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 plutil -lint Info.plist
 cp Info.plist "$contents/"
-cp -R Resources/*.lproj Resources/TrayLogo.svg Resources/RouteAtlas.json "$contents/Resources/"
+cp "$work/usque-policy" "$contents/Helpers/usque-policy"
+swiftc "${flags[@]}" -warnings-as-errors -O ../../tool/macos-agent/{Maintenance,Main}.swift -o "$contents/Helpers/usque-agent-maintenance"
+codesign --force --timestamp=none --sign - "$contents/Helpers/usque-agent-maintenance"
+cp -R Resources/*.lproj Resources/TrayLogo.svg Resources/RouteAtlas.json Resources/Mesh "$contents/Resources/"
+(
+    cd mesh
+    export CGO_CFLAGS="-mmacosx-version-min=13.0" CGO_LDFLAGS="-mmacosx-version-min=13.0"
+    go build -mod=readonly -trimpath -tags "$mesh_tags" -ldflags="-s -w" -o "$contents/Helpers/usque-mesh" .
+    go list -mod=readonly -tags "$mesh_tags" -deps -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}} {{.Module.Dir}}{{end}}{{end}}' . |
+        sort -u | while read -r module directory; do
+            [[ -n "$directory" ]] || continue
+            for license in LICENSE LICENSE.md LICENSE.txt; do
+                if [[ -f "$directory/$license" ]]; then
+                    printf '\n%s\n' "$module"
+                    cat "$directory/$license"
+                    break
+                fi
+            done
+        done > "$contents/Resources/Mesh-Licenses.txt"
+)
+codesign --force --timestamp=none --sign - "$contents/Helpers/usque-mesh"
+codesign --force --timestamp=none --sign - "$contents/Helpers/usque-policy"
 cp "$work/AppIcon.icns" "$contents/Resources/"
 cp ../../LICENSE.md "$contents/Resources/"
 for part in MacOS/usque-engine Helpers/usque-agent; do
     cp -p "$src/$part" "$contents/$part"
 done
-swiftc "${flags[@]}" -O -whole-module-optimization Sources/*.swift -o "$contents/MacOS/UsqueNative"
+swiftc "${flags[@]}" "${native[@]}" -O -whole-module-optimization Sources/*.swift -o "$contents/MacOS/UsqueNative"
 codesign --force --timestamp=none --sign - "$app"
 codesign --verify --deep --strict "$app"
 cmp "$src/MacOS/usque-engine" "$contents/MacOS/usque-engine"

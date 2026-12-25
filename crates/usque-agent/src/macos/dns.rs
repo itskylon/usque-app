@@ -120,7 +120,8 @@ unsafe extern "C" {
         value: Ref,
     ) -> u8;
     fn SCPreferencesPathRemoveValue(prefs: Ref, path: core_foundation::string::CFStringRef) -> u8;
-    fn SCNetworkServiceCopyAll(prefs: Ref) -> core_foundation::array::CFArrayRef;
+    fn SCNetworkSetCopyCurrent(prefs: Ref) -> Ref;
+    fn SCNetworkSetCopyServices(set: Ref) -> core_foundation::array::CFArrayRef;
     fn SCNetworkServiceGetServiceID(service: Ref) -> core_foundation::string::CFStringRef;
     fn SCNetworkServiceGetEnabled(service: Ref) -> u8;
     fn SCNetworkServiceGetInterface(service: Ref) -> Ref;
@@ -193,12 +194,18 @@ fn path(service: uuid::Uuid) -> CFString {
     ))
 }
 
-/// Snapshot all enabled physical services before writing any preferences.
-/// A newly enabled/added service must trigger a protected reconfiguration.
-pub fn snapshot(servers: &[IpAddr]) -> io::Result<Vec<DnsReceipt>> {
-    let prefs = Preferences::open()?;
-    // SAFETY: prefs lives throughout enumeration; Copy returns ownership.
-    let raw = unsafe { SCNetworkServiceCopyAll(prefs.0.as_CFTypeRef()) };
+fn current_services(prefs: &CFType) -> io::Result<CFArray<CFType>> {
+    // configd only publishes Setup:/ entries for the current location. Writing
+    // to another location would change unrelated settings and fail readback.
+    // SAFETY: prefs is retained for this call.
+    let current = unsafe { SCNetworkSetCopyCurrent(prefs.as_CFTypeRef()) };
+    if current.is_null() {
+        return Err(invalid());
+    }
+    // SAFETY: Copy returned an owned network set.
+    let current = unsafe { CFType::wrap_under_create_rule(current) };
+    // SAFETY: the network set lives through the copy.
+    let raw = unsafe { SCNetworkSetCopyServices(current.as_CFTypeRef()) };
     if raw.is_null() {
         return Err(invalid());
     }
@@ -207,6 +214,14 @@ pub fn snapshot(servers: &[IpAddr]) -> io::Result<Vec<DnsReceipt>> {
     if services.len() > 64 {
         return Err(invalid());
     }
+    Ok(services)
+}
+
+/// Snapshot enabled physical services in the current network location.
+/// A newly enabled/added service must trigger a protected reconfiguration.
+pub fn snapshot(servers: &[IpAddr]) -> io::Result<Vec<DnsReceipt>> {
+    let prefs = Preferences::open()?;
+    let services = current_services(&prefs.0)?;
     let mut receipts = Vec::new();
     for service in services.iter() {
         let raw = service.as_CFTypeRef();
@@ -329,6 +344,48 @@ pub fn apply(receipt: &DnsReceipt, restore: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only integration check on a Mac with multiple network locations"]
+    fn dns_snapshot_only_targets_current_location() {
+        let name = CFString::new("Usque DNS service check");
+        // SAFETY: read-only preferences, with the default allocator and store.
+        let raw = unsafe {
+            SCPreferencesCreate(
+                std::ptr::null(),
+                name.as_concrete_TypeRef(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!raw.is_null());
+        // SAFETY: Create returned an owned preferences reference.
+        let prefs = unsafe { CFType::wrap_under_create_rule(raw) };
+        unsafe extern "C" {
+            fn SCPreferencesGetValue(prefs: Ref, key: core_foundation::string::CFStringRef) -> Ref;
+        }
+        let key = CFString::new("CurrentSet");
+        // SAFETY: prefs and key are live throughout the lookup.
+        let set = unsafe { SCPreferencesGetValue(prefs.as_CFTypeRef(), key.as_concrete_TypeRef()) };
+        assert!(!set.is_null());
+        // SAFETY: retain the borrowed value before checking its type.
+        let set = unsafe { CFType::wrap_under_get_rule(set) }
+            .downcast::<CFString>()
+            .unwrap();
+        let services = current_services(&prefs).unwrap();
+        assert!(!services.is_empty());
+        for service in services.iter() {
+            // SAFETY: the array retains each service during inspection.
+            let id = unsafe { SCNetworkServiceGetServiceID(service.as_CFTypeRef()) };
+            assert!(!id.is_null());
+            // SAFETY: the service owns its identifier.
+            let id = unsafe { CFString::wrap_under_get_rule(id) };
+            let path = CFString::new(&format!("{set}/Network/Service/{id}"));
+            // SAFETY: prefs and path are live, no returned reference escapes.
+            let link = unsafe {
+                SCPreferencesPathGetValue(prefs.as_CFTypeRef(), path.as_concrete_TypeRef())
+            };
+            assert!(!link.is_null(), "service outside current network location");
+        }
+    }
     #[test]
     fn configd_can_unpublish_an_empty_restored_dns_dictionary() {
         let empty = encode(&Dictionary::from_CFType_pairs(&[])).unwrap();

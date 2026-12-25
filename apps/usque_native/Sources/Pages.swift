@@ -74,6 +74,13 @@ struct Accounts: View {
         } message: { account in
             Text(verbatim: String(format: L("确定删除“%@”吗？此操作将移除本机两个客户端共用的账号和凭据，并可能解绑付费许可证。删除后无法撤销。"), account.string(2)))
         }
+        .task(id: store.enrollmentRequest) {
+            guard let id = store.enrollmentRequest else { return }
+            store.enrollmentRequest = nil
+            guard !enrollment, id.isEmpty || id == store.accountID else { return }
+            initialID = id
+            enrollment = true
+        }
         .sheet(isPresented: $enrollment) {
             if let engine = store.engine {
                 EnrollmentSheet(engine: engine, profileID: initialID) { identities = []; store.reload() }
@@ -106,7 +113,40 @@ private struct NumberEdit: View {
 
 struct ProxyPage: View {
     @ObservedObject var store: Store
+    @State private var confirmingRepair = false
     var body: some View {
+        Panel(store.modeTitle) {
+            Line("WARP", "shield", note: store.localWarpOnly
+                 ? L("仅使用本地 SOCKS5 或 HTTP 代理的应用通过 WARP。")
+                 : L("单独开启时，WARP 通过虚拟网卡接管流量。")) {
+                Toggle("WARP", isOn: store.warpSwitch).labelsHidden()
+            }
+            Divider()
+            Line(L("系统代理"), "display", note: L("自动启用分流入口，使用系统代理的应用按规则连接。")) {
+                Toggle(L("系统代理"), isOn: store.systemProxySwitch).labelsHidden()
+            }
+        }.toggleStyle(.switch).controlSize(.small).disabled(store.modeBusy)
+        if store.ready && store.serviceNeedsRepair {
+            Line(store.caps.int(4) != 1 ? L("系统代理暂不可用") : L("全局 WARP 暂不可用"),
+                 "exclamationmark.triangle", note: L("请先关闭 WARP 和系统代理，再修复后台服务。")) {
+                Button(L("修复后台服务")) { confirmingRepair = true }
+                    .disabled(!store.canRepairService)
+            }
+            .alert(L("修复后台服务"), isPresented: $confirmingRepair) {
+                Button(L("取消"), role: .cancel) {}
+                Button(L("修复后台服务")) { Task { await store.repairService() } }
+            } message: {
+                Text(L("需要管理员授权，将安装或替换本机的 Usque 后台服务并重启网络引擎。完成后需手动连接。"))
+            }
+        }
+        if store.systemProxyOn {
+            if !store.warpOn {
+                Label(L("当前 WARP 未就绪，公司请求将被阻止。"), systemImage: "lock.fill")
+                    .foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Text(L("关闭系统代理后可修改本地监听设置。"))
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        }
         ForEach([2,3], id: \.self) { kind in
             let socks = kind == 2
             let key: Setting = socks ? .socks : .http
@@ -118,11 +158,7 @@ struct ProxyPage: View {
                 Line(L("监听端口"), note: listeners.joined(separator: "   ")) {
                     NumberEdit(store: store, field: socks ? .socksPort : .httpPort)
                 }
-            }
-        }
-        Panel("macOS") {
-            Feature(store: store, key: .system, name: L("系统代理"), icon: "display",
-                    hint: L("需要启用 HTTP，开启将更改 macOS 系统代理。"), available: store.enabled(.http) && store.caps.int(4) == 1)
+            }.disabled(store.systemProxyOn || store.modeBusy)
         }
         Text(L("修改端口会同步更新上述所有监听地址的端口，保留原有地址。使用 Surge 时请保持两边端口一致。"))
             .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
@@ -131,8 +167,12 @@ struct ProxyPage: View {
 
 struct Preferences: View {
     @ObservedObject var store: Store
+    @Environment(\.dashboardWidth) private var width
+    @Environment(\.colorScheme) private var scheme
     @AppStorage(AppLanguage.preference) private var language = AppLanguage.system
     @AppStorage("appearance") var appearance = 0
+    @AppStorage("mcpEnabled") private var mcpEnabled = false
+    @AppStorage("mcpAllowWrites") private var mcpAllowWrites = false
     @State private var pendingMode: TunnelMode?
 
     private var modeSelection: Binding<TunnelMode> {
@@ -156,34 +196,178 @@ struct Preferences: View {
     private func selection(_ key: Setting) -> Binding<Int> {
         Binding(get: { store.value(key) }, set: { store.save(key, $0) })
     }
+
     var body: some View {
-        Panel(L("通用")) {
-            Line(L("语言"), "globe") {
+        let wide = width >= 1070
+        let columns = wide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+            : AnyLayout(VStackLayout(spacing: 16))
+        columns {
+            VStack(spacing: 16) {
+                general
+                localMCP
+            }
+            network
+        }
+        .frame(maxWidth: wide ? .infinity : 760)
+    }
+
+    private func group<Content: View>(_ title: String, icon: String, tint: Color,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            Label {
+                Text(title).font(.system(size: 16, weight: .semibold))
+            } icon: {
+                Image(systemName: icon).font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(tint).frame(width: 22)
+            }
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, 10)
+            content()
+        }
+        .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(scheme == .dark ? Color(red: 0.13, green: 0.14, blue: 0.16) : .white, in: shape)
+        .overlay(shape.strokeBorder(.primary.opacity(0.07)))
+    }
+
+    private var general: some View {
+        group(L("通用"), icon: "slider.horizontal.3", tint: .blue) {
+            Line(L("外观")) {
+                HStack(spacing: 12) {
+                    appearanceChoice(0, L("跟随系统"))
+                    appearanceChoice(1, L("浅色"))
+                    appearanceChoice(2, L("深色"))
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(L("外观"))
+            }.padding(.bottom, 8)
+            Divider()
+            Line(L("语言")) {
                 Picker(L("语言"), selection: $language) {
                     ForEach(AppLanguage.allCases, id: \.self) { option in
                         Text(verbatim: option.title).tag(option)
                     }
-                }.labelsHidden().frame(width: 230, alignment: .trailing)
+                }.labelsHidden().frame(width: 170)
             }
             Divider()
-            Line(L("外观"), "circle.lefthalf.filled") {
-                Picker(L("外观"), selection: $appearance) {
-                    Text(L("跟随系统")).tag(0)
-                    Text(L("浅色")).tag(1)
-                    Text(L("深色")).tag(2)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 230)
-            }
-            Divider()
-            Feature(store: store, key: .auto, name: L("启动时自动连接"), icon: "bolt",
+            Feature(store: store, key: .auto, name: L("启动时自动连接"), icon: "",
                     hint: L("仅在独立启动引擎时发起连接"), available: true)
         }
-        Panel(L("网络")) {
-            Line(L("隧道模式"), "point.3.connected.trianglepath.dotted", note: modeHint) {
-                Picker(L("隧道模式"), selection: modeSelection) {
-                    Text(verbatim: TunnelMode.connectIP.title).tag(TunnelMode.connectIP)
-                    Text(L("L4 TCP（实验性）")).tag(TunnelMode.l4)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 264)
-                    .disabled(!store.canEditMode)
+    }
+
+    private func appearanceChoice(_ choice: Int, _ name: String) -> some View {
+        let selected = appearance == choice
+        let border = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button { appearance = choice } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    appearanceSample(dark: choice == 2)
+                    if choice == 0 {
+                        appearanceSample(dark: true).mask {
+                            HStack(spacing: 0) { Color.clear; Color.black }
+                        }
+                    }
+                }
+                .frame(width: 84, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(3)
+                .overlay(border.strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2))
+                Text(name).font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8).frame(width: 90)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // Draw both halves from the same window so the system preview is always aligned.
+    private func appearanceSample(dark: Bool) -> some View {
+        ZStack {
+            LinearGradient(colors: dark ? [.indigo, .black] : [.cyan.opacity(0.7), .indigo],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 2) {
+                        ForEach([Color.red, .yellow, .green], id: \.self) { color in
+                            Circle().fill(color).frame(width: 3, height: 3)
+                        }
+                    }
+                    Capsule().fill(Color.blue).frame(width: 16, height: 4)
+                    Spacer(minLength: 0)
+                }.padding(4).background(Color.gray.opacity(0.2))
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(0..<3) { index in
+                        Capsule().fill(Color.gray.opacity(0.35)).frame(width: index == 1 ? 20 : 28, height: 3)
+                    }
+                }.padding(.horizontal, 5)
+            }
+            .frame(height: 32)
+            .background(dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 4))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .shadow(color: .black.opacity(0.24), radius: 3, y: 2)
+        }.accessibilityHidden(true)
+    }
+
+    private var localMCP: some View {
+        group("MCP", icon: "terminal", tint: .purple) {
+            Line(L("启用本机 MCP 服务"), note: L("本机同一用户下的客户端可读取账号、设备和网络配置。")) {
+                Toggle(L("启用本机 MCP 服务"), isOn: Binding(get: { mcpEnabled }, set: { enabled in
+                    if !enabled { mcpAllowWrites = false }
+                    mcpEnabled = enabled
+                })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            if mcpEnabled && store.mcpUnavailable {
+                Label(L("本机 MCP 服务启动失败，请关闭后重新启用。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).padding(.bottom, 8)
+            }
+            Divider()
+            Line(L("允许更改和主动测试"), note: L("每次操作都需在 Usque 中确认。MCP 无法修改这两个开关。")) {
+                Toggle(L("允许更改和主动测试"), isOn: $mcpAllowWrites)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!mcpEnabled)
+            }
+            Divider()
+            Text(L("保持 Usque 运行。将下方路径填入 MCP 客户端的命令栏，参数填写 --mcp（stdio）。"))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 12)
+            CopyAddress(text: Bundle.main.executableURL?.path ?? "", multiline: true)
+                .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.bottom, 6)
+        }
+    }
+
+    private func tunnelChoice(_ mode: TunnelMode, icon: String) -> some View {
+        let selected = store.tunnelMode == mode
+        let title = mode == .l4 ? L("L4 TCP（实验性）") : mode.title
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Button { modeSelection.wrappedValue = mode } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Image(systemName: icon).font(.system(size: 18))
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                }.foregroundStyle(selected ? Color.accentColor : .secondary)
+                Text(title).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .padding(14)
+            .background(selected ? Color.accentColor.opacity(0.1) : .primary.opacity(0.035), in: shape)
+            .overlay(shape.strokeBorder(selected ? Color.accentColor : .primary.opacity(0.09)))
+            .contentShape(shape)
+        }.buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .disabled(!store.canEditMode)
+    }
+
+    private var network: some View {
+        group(L("网络"), icon: "network", tint: .teal) {
+            Text(L("隧道模式")).fontWeight(.medium).padding(.vertical, 10)
+            HStack(spacing: 12) {
+                tunnelChoice(.connectIP, icon: "globe")
+                tunnelChoice(.l4, icon: "bolt.horizontal")
             }
             .alert(L("切换隧道模式？"), isPresented: Binding(
                 get: { pendingMode != nil }, set: { if !$0 { pendingMode = nil } }
@@ -193,8 +377,12 @@ struct Preferences: View {
             } message: { mode in
                 Text(verbatim: String(format: L("切换到 %@ 需要重新连接 WARP，现有连接会中断。"), mode.title))
             }
-            Divider()
-            Line(L("传输协议"), "arrow.up.arrow.down") {
+            if !modeHint.isEmpty {
+                Text(modeHint).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+            }
+            Divider().padding(.top, 16)
+            Line(L("传输协议")) {
                 if store.tunnelMode == .l4 {
                     Label("HTTP/3", systemImage: "lock").foregroundStyle(.secondary)
                 } else {
@@ -206,7 +394,7 @@ struct Preferences: View {
                 }
             }
             Divider()
-            Line(L("IP 类型"), "globe") {
+            Line(L("IP 类型")) {
                 Picker(L("IP 类型"), selection: selection(.family)) {
                     Text(L("自动")).tag(1)
                     Text(L("优先 IPv4")).tag(2)
@@ -216,13 +404,15 @@ struct Preferences: View {
                 }.labelsHidden().frame(width: 170)
             }
             Divider()
-            Line("MTU", "shippingbox") { NumberEdit(store: store, field: .mtu) }
+            Line("MTU") { NumberEdit(store: store, field: .mtu) }
             Divider()
-            Feature(store: store, key: .kill, name: L("断网保护"), icon: "shield.lefthalf.filled",
+            Feature(store: store, key: .kill, name: L("断网保护"), icon: "",
                     hint: L("仅适用于虚拟网卡，连接中断时阻止流量直连"), available: store.enabled(.tun) && store.caps.int(1) == 1)
+            Divider()
+            Label(L("网络设置由 Rust 引擎统一保存，共用于所有账号。"), systemImage: "info.circle")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 14).padding(.bottom, 6)
         }.disabled(!store.editable)
-        Text(L("网络设置由 Rust 引擎统一保存，共用于所有账号。")).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

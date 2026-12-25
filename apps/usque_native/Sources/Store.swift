@@ -94,11 +94,29 @@ enum Setting: String {
 
 @MainActor final class Store: ObservableObject {
     let monitor = NetworkMonitor()
+    let origin = OriginLocator()
+    let policies = PolicyCenter()
+    lazy var proxy = PolicyProxy(runtime: policies.runtime)
+    @Published var proxyManaged = false
+    @Published var proxyRecoveryPending = false
+    @Published var changingMode = false
+    var suppressWarpPorts = false
+    lazy var requests = RequestMonitor(store: self)
+
     let host: EngineHosting
     init(host: EngineHosting? = nil) { self.host = host ?? EngineHost() }
     @Published var engine: Engine?
     @Published var session = Session(raw: Wire()) {
-        didSet { if recoveryFailed && !session.needsNetworkRecovery { recoveryFailed = false } }
+        didSet {
+            if recoveryFailed && !session.needsNetworkRecovery { recoveryFailed = false }
+            let live = TunnelPorts(session)
+            func ownedPort(_ value: Int?) -> Int {
+                guard !suppressWarpPorts, host.ownsProcess, let value, value != 1090 else { return 0 }
+                return value
+            }
+            let ports = PolicyPorts(socks: ownedPort(live.socks), http: ownedPort(live.http))
+            if policies.ports != ports { policies.updatePorts(ports) }
+        }
     }
     @Published private(set) var recoveryFailed = false
     @Published var caps = Wire()
@@ -112,9 +130,12 @@ enum Setting: String {
     @Published var failed = false
     @Published var diagnostic = Wire()
     @Published var section = SectionID.home
+    @Published var enrollmentRequest: String?
+    @Published var mcpUnavailable = false
     var requestedSite: TestSite?
     @Published var routeTrace: RouteTrace?
     #if UI_CHECK
+    var endpointPreview: EndpointCatalog?
     var routePreview: (origin: RouteOrigin, site: TestSite?, result: SiteObservation?, period: TrafficPeriod)?
     #endif
 
@@ -160,7 +181,7 @@ enum Setting: String {
         noticeText = text
     }
 
-    func start() {
+    func start(afterRepair: Bool = false) {
         guard !starting, !busy else { return }
         starting = true
         polling?.cancel()
@@ -182,8 +203,19 @@ enum Setting: String {
                     try await refresh(client, full: true)
                     try Task.checkCancellation()
                     starting = false
-                    if !takingOver && host.ownsProcess && enabled(.auto) && session.phase == 1 {
-                        toggle(background: true)
+                    if afterRepair {
+                        if proxyRecoveryPending { await startProxyRecovery() }
+                        if !serviceNeedsRepair && !proxyRecoveryPending {
+                            message(L("后台服务已就绪。"))
+                        } else {
+                            message(L("后台服务修复已取消或服务仍不可用。"), error: true)
+                        }
+                    } else if !takingOver && host.ownsProcess && enabled(.auto) && session.phase == 1 {
+                        // Reuse the saved frontends. An existing local-only
+                        // user must never be silently upgraded to global TUN.
+                        perform { [self] client in
+                            try await sendConnectionRequest(client, stop: false, background: true)
+                        }
                     }
                     var tick = 0
                     while !Task.isCancelled {
@@ -214,7 +246,7 @@ enum Setting: String {
         }
     }
 
-    private func refresh(_ client: Engine, full: Bool, sample: Bool = true) async throws {
+    func refresh(_ client: Engine, full: Bool, sample: Bool = true) async throws {
         let previous = generation
         // Opt in to resolver and handshake location only on the local status
         // channel. Older engines safely ignore these fields.
@@ -233,11 +265,37 @@ enum Setting: String {
         if checking, let result = try? await client.call(38).message(19) { diagnostic = result }
     }
 
-    private static func readProfiles(_ client: Engine) async throws -> Wire {
+    static func readProfiles(_ client: Engine) async throws -> Wire {
         guard let list = try await client.call(11, Wire().setting(1, 1)).message(12) else {
             throw EngineError.invalidResponse
         }
         return list
+    }
+
+    // Await the same busy/polling barrier as the UI. Recheck the account after
+    // interactive confirmation and never replay a write if read-back fails.
+    func performChecked<T>(_ action: (Engine) async throws -> T) async throws -> T {
+        guard let engine, ready, !busy, !starting else { throw EngineError.rejected("ENGINE_NOT_READY") }
+        let expectedID = accountID
+        generation += 1
+        busy = true
+        defer { busy = false }
+        try await refresh(engine, full: true, sample: false)
+        try Task.checkCancellation()
+        guard expectedID == accountID else { throw EngineError.rejected("PROFILE_CHANGED") }
+        let result: T
+        do {
+            result = try await action(engine)
+        } catch {
+            // Disconnect and delete can already have changed local state on failure.
+            try? await refresh(engine, full: true, sample: false)
+            if case EngineError.rejected(EngineError.recoveryCode) = error {
+                recoveryFailed = session.needsNetworkRecovery
+            }
+            throw error
+        }
+        try await refresh(engine, full: true, sample: false)
+        return result
     }
 
     func perform(_ action: @escaping (Engine) async throws -> Void) {
@@ -303,13 +361,10 @@ enum Setting: String {
 
     func toggle(background: Bool = false) {
         guard ready else { start(); return }
-        let stop = session.canStop
-        perform { [self] engine in
-            try await sendConnectionRequest(engine, stop: stop, background: background)
-        }
+        requestMode(warp: !warpOn, systemProxy: proxyManaged, background: background)
     }
 
-    private func sendConnectionRequest(_ engine: Engine, stop: Bool, background: Bool = false) async throws {
+    func sendConnectionRequest(_ engine: Engine, stop: Bool, background: Bool = false) async throws {
         let request = Wire().setting(1, accountID).setting(2, caps.int(51)).setting(3, background ? 1 : 0)
         let response = try await engine.call(stop ? 13 : 12, stop ? Wire() : request)
         guard let state = response.message(11) else { throw EngineError.invalidResponse }
@@ -318,6 +373,9 @@ enum Setting: String {
 
     func save(_ key: Setting, _ value: Int) {
         guard editable, self.value(key) != value else { return }
+        if key == .system { setSystemProxy(value == 1); return }
+        if key.isPort && value == 1090 { message(L("分流入口已保留此端口。"), error: true); return }
+        if systemProxyOn && [.tun, .http, .socks, .socksPort, .httpPort, .kill].contains(key) { return }
         if key == .dataPlane {
             guard let mode = TunnelMode(rawValue: value), canEditMode, mode != tunnelMode,
                   mode != .l4 || supportsL4 else { return }
@@ -350,19 +408,23 @@ enum Setting: String {
         }
     }
 
+    // ProfileList carries device-wide routing only once (shared_network_profile).
+    // Restore it before editing or an append/removal would replace unrelated rules.
+    static func editableProfile(_ list: Wire, accountID: String) throws -> Wire {
+        guard list.string(2) == accountID, let active = list.messages(1).first(where: { $0.string(1) == accountID })
+        else { throw EngineError.rejected("PROFILE_CHANGED") }
+        guard let routing = list.message(4)?.message(25) else { return active }
+        return active.setting(25, routing)
+    }
+
     private func update(_ transform: @escaping (Wire) throws -> (Wire, [String])) {
         guard editable else { return }
         let id = accountID
         perform { [self] engine in
             let fresh = try await Self.readProfiles(engine)
-            guard fresh.string(2) == id, let active = fresh.messages(1).first(where: { $0.string(1) == id })
-            else { throw EngineError.rejected("PROFILE_CHANGED") }
+            let active = try Self.editableProfile(fresh, accountID: id)
             let (next, fields) = try transform(active)
-            var request = Wire().setting(1, UUID().uuidString).setting(2, id).setting(3, next)
-            for field in fields { request = request.appending(4, field) }
-            guard let result = try await engine.call(41, request).message(22) else {
-                throw EngineError.invalidResponse
-            }
+            let result = try await Self.saveNetworkSettings(engine, profile: next, fields: fields)
             if result.has(10) && result.int(10) == 0 { message(L("设置未保存，请刷新后重试。"), error: true); return }
             switch result.int(7) {
             case 1, 3: break
@@ -373,6 +435,15 @@ enum Setting: String {
             default: message(L("未确认新设置已生效，请检查运行状态。"), error: true)
             }
         }
+    }
+
+    static func saveNetworkSettings(_ engine: Engine, profile: Wire, fields: [String]) async throws -> Wire {
+        var request = Wire().setting(1, UUID().uuidString).setting(2, profile.string(1)).setting(3, profile)
+        for field in fields { request = request.appending(4, field) }
+        guard let result = try await engine.call(41, request).message(22) else {
+            throw EngineError.invalidResponse
+        }
+        return result
     }
 
     func runDiagnostics() {

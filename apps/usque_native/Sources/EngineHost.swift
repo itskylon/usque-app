@@ -81,8 +81,13 @@ final class EngineHost: EngineHosting {
         let profile = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/Usque")
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: PolicyRuntime.directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let process = Process()
         process.executableURL = executable
+        process.environment = ProcessInfo.processInfo.environment.merging(["USQUE_MESH_DIR": Mesh.runtime.path,
+            "USQUE_WARP_SHARE_SOCKET": PolicyRuntime.shareSocket.path,
+            "USQUE_COMPANY_NAMES": PolicyRuntime.company.path]) { _, new in new }
         process.arguments = ["--config", profile.appendingPathComponent("config.json").path,
                              "--socket", endpoint, "--parent-pid", String(getpid())]
         process.standardInput = FileHandle.nullDevice
@@ -127,11 +132,27 @@ final class EngineHost: EngineHosting {
         return path
     }
 
+    private nonisolated static let serviceRoot = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.usque.agent")
+
+    // A policy listener may acquire a system lease only from the pinned copy.
+    nonisolated static func installedEngine() async -> URL? {
+        #if INTEGRATION || UI_CHECK
+        return nil
+        #else
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        return await Task.detached { () -> URL? in
+            guard let engine = try? resolveEngine(in: contents),
+                  engine == serviceRoot.appendingPathComponent("usque-engine") else { return nil }
+            return engine
+        }.value
+        #endif
+    }
+
     /// Match the installed pair exactly, as in the Flutter macOS runner's
     /// matchesInstalledMacosService. Identical version labels are insufficient.
     private nonisolated static func resolveEngine(in contents: URL) throws -> URL {
         let files = FileManager.default
-        let root = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.usque.agent")
+        let root = serviceRoot
         let bundled = contents.appendingPathComponent("MacOS/usque-engine")
         let agent = contents.appendingPathComponent("Helpers/usque-agent")
         guard files.isExecutableFile(atPath: bundled.path) else {

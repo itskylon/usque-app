@@ -284,3 +284,12 @@ async fn dropping_the_first_lookup_does_not_orphan_a_waiter() {
     assert_eq!(resolver.resolve("example.test").await.unwrap(), expected);
     harness.stop().await;
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn with_test_gateway(test: impl AsyncFnOnce(Resolver)) {
+    let harness = FinalHarness::new(Behavior::Echo, Behavior::Echo, true);
+    harness.resolver.enable_gateway_reuse();
+    test(proxy(&harness)).await;
+    assert_eq!(harness.dialer.queries.queries.load(Ordering::Acquire), 2);
+    harness.stop().await;
+}

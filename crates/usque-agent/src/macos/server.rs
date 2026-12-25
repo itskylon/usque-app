@@ -304,6 +304,7 @@ fn validate_request(request: &p::AgentRequest, sequence: &mut u64) -> io::Result
 }
 impl Service {
     fn status(&mut self, owner: Owner) -> p::MacosPlatformStatus {
+        let proxy_supported = self.proxy.is_some() && self.state.is_some();
         let mut status = p::MacosPlatformStatus {
             protocol_version: super::MACOS_PROTOCOL_VERSION,
             agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -311,7 +312,12 @@ impl Service {
             release_approved: super::RELEASE_APPROVED,
             test_tun_enabled: super::TEST_TUN_ENABLED,
             system_proxy_active: self.proxy.as_ref().is_some_and(|proxy| proxy.active()),
-            system_proxy_supported: self.proxy.is_some() && self.state.is_some(),
+            system_proxy_supported: proxy_supported,
+            policy_proxy_supported: proxy_supported,
+            own_policy_proxy_active: self
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.own_policy_active(owner)),
             system_proxy_recovery_pending: self.proxy.as_mut().is_none_or(|proxy| proxy.pending()),
             failure: self.failure as i32,
             dynamic_hostname_endpoint_leases: true,

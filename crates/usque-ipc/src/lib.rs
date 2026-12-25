@@ -31,6 +31,12 @@ mod macos_contract_tests {
 #[cfg(target_os = "linux")]
 pub mod unix_fd;
 
+impl std::fmt::Debug for v1::RequestJournalDelta {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RequestJournalDelta { [REDACTED] }")
+    }
+}
+
 impl std::fmt::Debug for v1::TrafficHistory {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("TrafficHistory { [REDACTED] }")

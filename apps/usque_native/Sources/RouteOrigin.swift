@@ -88,11 +88,11 @@ struct OriginNetwork: Equatable {
     let proxied: Bool
     let connected: Bool
 
-    init(_ session: Session) {
+    init(_ session: Session, systemProxy: Bool = false) {
         connected = session.connected
         v4 = session.connected ? session.exit.string(1) : ""
         v6 = session.connected ? session.exit.string(2) : ""
-        proxied = session.active(1) || session.active(4)
+        proxied = systemProxy || session.active(1) || session.active(4)
     }
 
     func decode(_ data: Data) -> RouteOrigin {

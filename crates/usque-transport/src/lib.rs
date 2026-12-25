@@ -53,6 +53,7 @@ mod proxy_udp;
 mod queue_metrics;
 mod recovery_policy;
 mod relay;
+pub mod request_log;
 mod routing_reject;
 mod rustls_provider;
 mod socket;
@@ -69,6 +70,8 @@ mod tls_fingerprint;
 mod transport_performance;
 pub mod tun_pump;
 mod tunnel;
+#[cfg(target_os = "macos")]
+mod warp_share;
 #[cfg(feature = "wireguard")]
 pub mod warp_wireguard;
 #[cfg(feature = "wireguard")]

@@ -826,7 +826,7 @@ impl Drop for L4Runtime {
     }
 }
 
-fn should_preconnect_gateway(
+pub(crate) fn should_preconnect_gateway(
     profile: &Profile,
     provider: Option<&usque_core::IdentityProvider>,
 ) -> bool {

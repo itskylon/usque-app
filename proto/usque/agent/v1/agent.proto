@@ -860,6 +860,9 @@ message MacosProxyListener {
   string lease = 1;
   string loopback_ip = 2;
   uint32 port = 3;
+  // The standalone rule listener is fixed at 127.0.0.1:1090 and persists
+  // through WARP disconnects. Legacy proxy leases leave this false.
+  bool policy_listener = 4;
 }
 message MacosProxyRelease {
   string lease = 1;
@@ -932,6 +935,10 @@ message MacosPlatformStatus {
   bool caller_owns_transaction = 18;
   bool dynamic_hostname_endpoint_leases = 19;
   bool connected_endpoint_probe_leases = 20;
+  // Only visible to an authenticated Engine of the same user as the lease.
+  bool own_policy_proxy_active = 21;
+  // Require explicit support before submitting a policy_listener request.
+  bool policy_proxy_supported = 22;
 }
 message MacosDescriptor {
   MacosFence fence = 1;

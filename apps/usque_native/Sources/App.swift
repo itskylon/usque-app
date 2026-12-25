@@ -8,11 +8,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private var tray: NSStatusItem!
     private var subscription: AnyCancellable?
-    private var rateSubscription: AnyCancellable?
+    private var mcp: MCPServer?
     private var quitting = false
     private var menuLanguage: AppLanguage?
 
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--mcp" {
+            MCPStdio.run()
+            return
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -44,14 +48,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.isReleasedWhenClosed = false
         window.isMovableByWindowBackground = true
         window.contentView = NSHostingView(rootView: Shell(store: store))
-        window.minSize = NSSize(width: 976, height: 616)
+        window.contentMinSize = NSSize(width: 640, height: 480)
         window.center()
         window.setFrameAutosaveName("UsqueNativeMain")
         NotificationCenter.default.addObserver(self, selector: #selector(updateVisibility),
             name: NSWindow.didChangeOcclusionStateNotification, object: window)
         show()
         updateVisibility()
-        store.start()
+        store.policies.start()
+        Mesh.shared.observeSharing(store)
+        Task {
+            await store.startProxyRecovery()
+            store.start()
+            if store.proxyRecoveryPending {
+                store.message(L("系统代理尚未恢复，请关闭系统代理重试。"), error: true)
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "meshEnabled") { Mesh.shared.start(interactive: false) }
         #endif
     }
 
@@ -66,6 +79,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func applyPreferences() {
+        #if !UI_CHECK
+        if !quitting && UserDefaults.standard.bool(forKey: "mcpEnabled") {
+            if mcp == nil {
+                do {
+                    mcp = try MCPServer(store: store)
+                    store.mcpUnavailable = false
+                } catch { store.mcpUnavailable = true }
+            }
+        } else {
+            mcp?.stop()
+            mcp = nil
+            store.mcpUnavailable = false
+        }
+        #endif
         if menuLanguage != AppLanguage.current {
             menuLanguage = AppLanguage.current
             installMenu()
@@ -81,7 +108,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func settings() { store.section = .preferences; show() }
-    @objc private func toggle() { store.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -124,42 +150,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        rateSubscription = nil
+        // Release the hosting view and its traffic task as soon as tracking ends.
+        menu.items.first?.view = nil
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
-        menu.addItem(withTitle: "Usque · " + store.session.label, action: nil, keyEquivalent: "").isEnabled = false
-        let rate = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
-        rate.isEnabled = false
-        rateSubscription = store.$session.map(\.menuRate).removeDuplicates().sink { [weak rate] title in
-            rate?.title = title
+        TrayMenu.populate(menu, store: store) { [weak self] section in
+            self?.store.section = section
+            self?.show()
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: L("显示主窗口"), action: #selector(show), keyEquivalent: "").target = self
-        let action = menu.addItem(withTitle: store.actionTitle, action: #selector(toggle), keyEquivalent: "")
-        action.target = self
-        action.isEnabled = !store.busy && !store.starting && store.session.phase != 8
+        menu.addItem(withTitle: L("显示主窗口"), action: #selector(show), keyEquivalent: "o").target = self
         menu.addItem(withTitle: L("偏好设置…"), action: #selector(settings), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L("退出 Usque Native"), action: #selector(quit), keyEquivalent: "q").target = self
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateLater }
-        guard !store.busy, window?.attachedSheet == nil else { show(); NSSound.beep(); return .terminateCancel }
+        guard !store.busy, !store.changingMode, window?.attachedSheet == nil else { show(); NSSound.beep(); return .terminateCancel }
         quitting = true
+        applyPreferences()
         Task {
             do {
+                store.changingMode = true
+                defer { store.changingMode = false }
+                try await store.releaseProxy()
+                store.policies.disable()
                 try await store.stop()
+                store.policies.shutdown()
+                Mesh.shared.stop(clear: false)
+                try? FileManager.default.removeItem(at: Mesh.runtime)
                 sender.reply(toApplicationShouldTerminate: true)
             } catch {
                 quitting = false
+                applyPreferences()
                 sender.reply(toApplicationShouldTerminate: false)
                 show()
-                store.message(L("引擎未确认退出，请检查连接状态。"), error: true)
-                store.start()
+                if !store.systemProxyOn { store.start() }
+                store.message(error.localizedDescription, error: true)
             }
         }
         return .terminateLater
