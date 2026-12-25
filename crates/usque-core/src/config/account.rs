@@ -3,11 +3,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{DEFAULT_PROFILE_ID, EndpointSettings, verified_zero_trust_ipv4_only_ingress};
+use super::{DEFAULT_PROFILE_ID, EndpointSettings};
 
 /// Account-scoped Zero Trust endpoint addresses. Port and SNI remain in
-/// the device-wide network settings. Only registration and legacy recovery
-/// require the official ingress ranges; manual overrides accept any IP pair.
+/// the device-wide network settings. Registration and legacy recovery check
+/// the ingress contract separately from user-supplied overrides.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedEndpointIps {
     pub ipv4: Ipv4Addr,
@@ -22,13 +22,16 @@ impl ManagedEndpointIps {
         }
     }
 
-    /// Apply the registration ingress policy when recovering an older schema
-    /// from its migration backup or deciding whether an address is managed.
+    pub(super) fn is_public_ipv4_only(&self) -> bool {
+        self.ipv6.is_unspecified()
+            && crate::endpoint_subscriptions::is_usable_public_endpoint_ip(self.ipv4.into())
+    }
+
+    /// Address shape only. Callers must also establish the account source.
     pub fn matches_zero_trust_contract(&self) -> bool {
         (self.ipv4.octets()[..3] == [162, 159, 197]
             && self.ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102])
-            || (Some(self.ipv4) == verified_zero_trust_ipv4_only_ingress()
-                && self.ipv6.is_unspecified())
+            || self.is_public_ipv4_only()
     }
 }
 

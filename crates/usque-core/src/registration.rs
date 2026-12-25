@@ -426,7 +426,25 @@ impl ConsumerRegistrationClient {
             .await
             .map_err(zero_trust_contract_error)?;
         let endpoint = zero_trust_endpoint(&enrolled)?;
-        let provider = IdentityProvider::zero_trust(callback.organization().to_owned())
+        let team = callback.organization();
+        let mut confirm_device = false;
+        if endpoint.ipv6.is_unspecified() {
+            // Some enrollment responses omit account metadata. Only trust a
+            // nonstandard ingress once the device is bound to the login team.
+            let organizations = [
+                registered.account.organization.as_deref(),
+                enrolled.account.organization.as_deref(),
+            ];
+            if organizations
+                .iter()
+                .flatten()
+                .any(|org| !org.eq_ignore_ascii_case(team))
+            {
+                return Err(RegistrationError::ZeroTrustContractChanged);
+            }
+            confirm_device = organizations.iter().all(Option::is_none);
+        }
+        let provider = IdentityProvider::zero_trust(team.to_owned())
             .map_err(|_| RegistrationError::InvalidZeroTrustTeam)?;
         let identity = identity_from_enrollment(key_pair, device_token, provider, enrolled, false)
             .map_err(|error| match error {
@@ -435,6 +453,12 @@ impl ConsumerRegistrationClient {
                 }
                 other => other,
             })?;
+        if confirm_device {
+            self.device_policy(&identity)
+                .await
+                .and_then(|device| device.validate_owner(identity.device_id(), team))
+                .map_err(zero_trust_contract_error)?;
+        }
         Ok(ZeroTrustRegistrationResult { identity, endpoint })
     }
 
@@ -476,14 +500,21 @@ impl ConsumerRegistrationClient {
         let Some(team) = identity.provider().organization() else {
             return Ok(None);
         };
-        let device: DeviceDnsPolicy = self
-            .send_without_body(
-                Method::GET,
-                self.registration_url(Some(identity.device_id()))?,
-                identity.access_token(),
-            )
-            .await?;
-        device.settings(identity.device_id(), team)
+        self.device_policy(identity)
+            .await?
+            .settings(identity.device_id(), team)
+    }
+
+    async fn device_policy(
+        &self,
+        identity: &WarpIdentity,
+    ) -> Result<DeviceDnsPolicy, RegistrationError> {
+        self.send_without_body(
+            Method::GET,
+            self.registration_url(Some(identity.device_id()))?,
+            identity.access_token(),
+        )
+        .await
     }
 
     pub async fn account_status(
@@ -874,23 +905,29 @@ struct GatewayPolicy {
 }
 
 impl DeviceDnsPolicy {
+    fn validate_owner(&self, device_id: &str, team: &str) -> Result<(), RegistrationError> {
+        if self.id != device_id
+            || !self.account.organization.eq_ignore_ascii_case(team)
+            || self
+                .policy
+                .as_ref()
+                .and_then(|p| p.organization.as_deref())
+                .is_some_and(|org| !org.eq_ignore_ascii_case(team))
+        {
+            return Err(RegistrationError::InvalidApiResponse);
+        }
+        Ok(())
+    }
+
     fn settings(
         self,
         device_id: &str,
         team: &str,
     ) -> Result<Option<WarpDnsSettings>, RegistrationError> {
-        if self.id != device_id || !self.account.organization.eq_ignore_ascii_case(team) {
-            return Err(RegistrationError::InvalidApiResponse);
-        }
+        self.validate_owner(device_id, team)?;
         let Some(policy) = self.policy else {
             return Ok(None);
         };
-        if policy
-            .organization
-            .is_some_and(|org| !org.eq_ignore_ascii_case(team))
-        {
-            return Err(RegistrationError::InvalidApiResponse);
-        }
         let Some(id) = policy.gateway_unique_id.filter(|id| !id.is_empty()) else {
             return Ok(None);
         };
@@ -926,6 +963,8 @@ struct AccountData {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Account {
+    #[serde(default)]
+    organization: Option<String>,
     #[serde(default)]
     account_type: String,
     #[serde(default)]
@@ -1111,15 +1150,13 @@ fn zero_trust_endpoint(enrollment: &AccountData) -> Result<EndpointSettings, Reg
         parse_endpoint_ipv4(&endpoint.v4).ok_or(RegistrationError::ZeroTrustContractChanged)?;
     let ipv6 =
         parse_endpoint_ipv6(&endpoint.v6).ok_or(RegistrationError::ZeroTrustContractChanged)?;
-    let standard_dual_stack =
-        ipv4.octets()[..3] == [162, 159, 197] && ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102];
-    // The authenticated enrollment service can return this IPv4-only ingress.
-    // Keep this exception narrow and retain the enrolled peer's public-key pin.
-    let verified_ipv4_only = crate::config::verified_zero_trust_ipv4_only_ingress() == Some(ipv4)
-        && endpoint.v4.parse::<SocketAddr>().ok()
-            == Some(SocketAddr::new(ipv4.into(), ZERO_TRUST_PORT))
-        && endpoint.v6 == "[::]:0";
-    if !standard_dual_stack && !verified_ipv4_only {
+    // Only the authenticated enrollment peer can supply a new single-stack
+    // ingress. Require its exact socket format before dropping the wire ports.
+    let ips = crate::ManagedEndpointIps { ipv4, ipv6 };
+    if !ips.matches_zero_trust_contract()
+        || (ipv6.is_unspecified()
+            && (endpoint.v4 != format!("{ipv4}:{ZERO_TRUST_PORT}") || endpoint.v6 != "[::]:0"))
+    {
         return Err(RegistrationError::ZeroTrustContractChanged);
     }
     let settings = EndpointSettings {
@@ -1365,6 +1402,7 @@ mod tests {
             id: "device-123".to_owned(),
             token: String::new(),
             account: Account {
+                organization: None,
                 account_type: String::new(),
                 warp_plus: true,
                 premium_data: 0,
@@ -1813,50 +1851,106 @@ mod tests {
     }
 
     #[test]
-    fn zero_trust_endpoint_accepts_the_verified_ipv4_only_ingress() {
+    fn zero_trust_endpoint_follows_the_enrolled_ipv4_across_logins() {
         let mut enrolled = enrollment(&MasqueKeyPair::generate());
-        let configured = crate::config::verified_zero_trust_ipv4_only_ingress();
-        let ipv4 = configured.unwrap_or(Ipv4Addr::new(192, 0, 2, 42));
-        let peer = enrolled.config.peers[0].endpoint.as_mut().unwrap();
-        peer.v4 = format!("{ipv4}:443");
-        peer.v6 = "[::]:0".to_owned();
-        if configured.is_none() {
-            assert!(matches!(
-                zero_trust_endpoint(&enrolled),
-                Err(RegistrationError::ZeroTrustContractChanged)
-            ));
-            return;
-        }
-        let endpoint = zero_trust_endpoint(&enrolled).unwrap();
-        assert_eq!(endpoint.ipv4, ipv4);
-        assert!(endpoint.ipv6.is_unspecified());
-        assert_eq!(endpoint.port, 443);
-        assert_eq!(endpoint.sni, ZERO_TRUST_SNI);
-        let mut profile = crate::Profile {
-            endpoint,
-            ip_policy: crate::IpPolicy::PreferIpv6,
-            ..crate::Profile::default()
-        };
-        assert_eq!(profile.endpoint_ip_policy(), crate::IpPolicy::Ipv4Only);
-        profile.ip_policy = crate::IpPolicy::Ipv6Only;
-        assert_eq!(
-            profile.validate(),
-            Err(crate::config::ConfigError::MissingZeroTrustIpv6Endpoint),
-        );
-        profile.endpoint.subscription_id = Some(uuid::Uuid::new_v4());
-        assert_eq!(profile.endpoint_ip_policy(), crate::IpPolicy::Ipv6Only);
-        assert_eq!(profile.validate(), Ok(()));
+        let mut config = crate::AppConfig::default();
+        config.network.ip_policy = crate::IpPolicy::PreferIpv6;
+        let id = uuid::Uuid::new_v4();
+        for ipv4 in [Ipv4Addr::new(1, 1, 1, 42), Ipv4Addr::new(1, 0, 0, 42)] {
+            let peer = enrolled.config.peers[0].endpoint.as_mut().unwrap();
+            peer.v4 = format!("{ipv4}:443");
+            peer.v6 = "[::]:0".to_owned();
+            let endpoint = zero_trust_endpoint(&enrolled).unwrap();
+            assert_eq!(endpoint.ipv4, ipv4);
+            assert!(endpoint.ipv6.is_unspecified());
+            assert_eq!(endpoint.port, 443);
+            assert_eq!(endpoint.sni, ZERO_TRUST_SNI);
 
+            let ips = crate::ManagedEndpointIps::from_endpoint(&endpoint);
+            if config.account(id).is_some() {
+                config.set_managed_endpoint_ips(id, ips).unwrap();
+            } else {
+                config.insert_account(id, "Work".into(), Some(ips)).unwrap();
+            }
+            config = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+            let mut profile = config.runtime_profile(id).unwrap();
+            assert_eq!(profile.endpoint.ipv4, ipv4);
+            assert!(profile.matches_zero_trust_ingress());
+            assert_eq!(profile.ip_policy, crate::IpPolicy::PreferIpv6);
+            assert_eq!(profile.endpoint_ip_policy(), crate::IpPolicy::Ipv4Only);
+            profile.ip_policy = crate::IpPolicy::Ipv6Only;
+            assert_eq!(
+                profile.validate(),
+                Err(crate::config::ConfigError::MissingZeroTrustIpv6Endpoint),
+            );
+            profile.endpoint.subscription_id = Some(uuid::Uuid::new_v4());
+            assert!(!profile.matches_zero_trust_ingress());
+            assert_eq!(profile.endpoint_ip_policy(), crate::IpPolicy::Ipv6Only);
+            assert_eq!(profile.validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn zero_trust_endpoint_requires_the_registered_source_for_ipv4_only() {
+        let ips = crate::ManagedEndpointIps {
+            ipv4: Ipv4Addr::new(1, 1, 1, 42),
+            ipv6: Ipv6Addr::UNSPECIFIED,
+        };
+        let mut account = crate::Account::default_account();
+        let network = crate::SharedNetworkSettings::default();
+        account.managed_endpoint_ips = Some(ips.clone());
+        let mut profile = network.hydrate(&account);
+        assert!(profile.matches_zero_trust_ingress());
+        let imported: crate::Profile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(!imported.matches_zero_trust_ingress());
+        assert!(!imported.endpoint.is_zero_trust_managed());
+        profile.endpoint.ipv4 = Ipv4Addr::new(1, 0, 0, 42);
+        assert!(!profile.matches_zero_trust_ingress());
+
+        let mut preset_network = network.clone();
+        preset_network.ip_policy = crate::IpPolicy::PreferIpv6;
+        preset_network.endpoint.preset_region = Some(crate::EndpointPresetRegion::De);
+        let preset = preset_network.hydrate(&account);
+        assert_eq!(
+            preset.endpoint.preset_region,
+            preset_network.endpoint.preset_region
+        );
+        assert_eq!(preset.endpoint_ip_policy(), crate::IpPolicy::PreferIpv6);
+        assert!(!preset.matches_zero_trust_ingress());
+
+        account.zero_trust_subscription_id = Some(uuid::Uuid::new_v4());
+        let subscription = network.hydrate(&account);
+        assert!(!subscription.matches_zero_trust_ingress());
+        assert_eq!(subscription.endpoint_ip_policy(), network.ip_policy);
+        account.zero_trust_subscription_id = None;
+        account.zero_trust_endpoint_override = Some(ips);
+        let manual = network.hydrate(&account);
+        assert!(!manual.matches_zero_trust_ingress());
+        assert_eq!(manual.endpoint_ip_policy(), network.ip_policy);
+    }
+
+    #[test]
+    fn zero_trust_endpoint_rejects_invalid_ipv4_only_responses() {
+        let mut enrolled = enrollment(&MasqueKeyPair::generate());
         for (v4, v6) in [
-            (format!("{ipv4}:444"), "[::]:0"),
-            (format!("{ipv4}:443"), "[::]:443"),
-            (
-                format!("{}:443", Ipv4Addr::from(u32::from(ipv4) ^ 1)),
-                "[::]:0",
-            ),
+            ("1.1.1.1", "[::]:0"),
+            ("1.1.1.1:444", "[::]:0"),
+            ("1.1.1.1:443", "[::]:443"),
+            ("1.1.1.1:443", "::"),
+            ("1.1.1.1:443", "[2001:db8::1]:0"),
+            ("example.org:443", "[::]:0"),
+            ("0.0.0.0:443", "[::]:0"),
+            ("127.0.0.1:443", "[::]:0"),
+            ("10.0.0.1:443", "[::]:0"),
+            ("100.64.0.1:443", "[::]:0"),
+            ("169.254.169.254:443", "[::]:0"),
+            ("192.0.2.42:443", "[::]:0"),
+            ("224.0.0.1:443", "[::]:0"),
+            ("255.255.255.255:443", "[::]:0"),
         ] {
             let peer = enrolled.config.peers[0].endpoint.as_mut().unwrap();
-            peer.v4 = v4;
+            peer.v4 = v4.to_owned();
             peer.v6 = v6.to_owned();
             assert!(matches!(
                 zero_trust_endpoint(&enrolled),
@@ -2035,11 +2129,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_trust_ipv4_only_requires_a_matching_organization() {
+        for (post_org, patch_org, device_org, accepted) in [
+            (Some("other"), Some("example-team"), None, false),
+            (Some("example-team"), Some("other"), None, false),
+            (None, None, Some("Example-Team"), true),
+            (None, None, Some("other"), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = listener.local_addr().unwrap();
+            let mut device = enrollment(&MasqueKeyPair::generate());
+            device.token = "device-bearer".to_owned();
+            device.account.organization = post_org.map(str::to_owned);
+            let registered = serde_json::to_vec(&device).unwrap();
+            device.account.organization = patch_org.map(str::to_owned);
+            let peer = device.config.peers[0].endpoint.as_mut().unwrap();
+            peer.v4 = "1.1.1.42:443".into();
+            peer.v6 = "[::]:0".into();
+            let enrolled = serde_json::to_vec(&device).unwrap();
+            let server = tokio::spawn(async move {
+                serve_registration_response(&listener, &registered).await;
+                serve_registration_response(&listener, &enrolled).await;
+                if let Some(org) = device_org {
+                    let response = serde_json::to_vec(&serde_json::json!({
+                        "id": "device-123", "account": { "organization": org }
+                    }))
+                    .unwrap();
+                    let request = serve_registration_response(&listener, &response)
+                        .await
+                        .to_ascii_lowercase();
+                    assert!(request.starts_with("get /v0a4471/reg/device-123 "));
+                    assert!(request.contains("authorization: bearer device-bearer"));
+                    assert!(!request.contains("cf-access-jwt-assertion:"));
+                }
+            });
+            let client = ConsumerRegistrationClient::with_api_root(
+                Url::parse(&format!("http://{socket}/")).unwrap(),
+            )
+            .unwrap();
+            let result = client.register_zero_trust(
+                &RegistrationOptions { terms_accepted: true, ..RegistrationOptions::default() },
+                "example-team",
+                "com.cloudflare.warp://example-team.cloudflareaccess.com/auth?token=assertion-for-test",
+            ).await;
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(RegistrationError::ZeroTrustContractChanged)
+                ));
+            }
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn zero_trust_assertion_is_post_only_and_device_bearer_is_patch_only() {
         check_zero_trust_registration(None).await;
-        if let Some(ipv4) = crate::config::verified_zero_trust_ipv4_only_ingress() {
-            check_zero_trust_registration(Some(ipv4)).await;
-        }
+        check_zero_trust_registration(Some(Ipv4Addr::new(1, 1, 1, 1))).await;
     }
 
     async fn check_zero_trust_registration(ipv4_only: Option<Ipv4Addr>) {
@@ -2052,6 +2203,7 @@ mod tests {
         let mut enrolled = enrollment(&endpoint_key);
         enrolled.id = "physical-device-456".to_owned();
         if let Some(ipv4) = ipv4_only {
+            enrolled.account.organization = Some("Example-Team".into());
             let endpoint = enrolled.config.peers[0].endpoint.as_mut().unwrap();
             endpoint.v4 = format!("{ipv4}:443");
             endpoint.v6 = "[::]:0".to_owned();
@@ -2367,6 +2519,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = listener.local_addr().unwrap();
         let body = serde_json::to_vec(&Account {
+            organization: None,
             account_type: "free".to_owned(),
             warp_plus: true,
             premium_data: 0,

@@ -317,22 +317,17 @@ mod ipv4_only_ingress_tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn verified_ipv4_only_ingress_keeps_the_tunnel_dual_stack() {
-        let verified_ingress = option_env!("USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS")
-            .and_then(|value| value.parse::<Ipv4Addr>().ok())
-            .filter(|address| !address.is_unspecified());
-        let ipv4 = verified_ingress.unwrap_or(Ipv4Addr::new(192, 0, 2, 42));
-        let profile = Profile {
-            endpoint: usque_core::EndpointSettings {
-                selection: usque_core::EndpointSelection::Custom,
-                ipv4,
-                ipv6: Ipv6Addr::UNSPECIFIED,
-                sni: "zt-masque.cloudflareclient.com".into(),
-                ..Default::default()
-            },
+    fn registered_ipv4_only_ingress_keeps_the_tunnel_dual_stack() {
+        let mut account = usque_core::Account::default_account();
+        account.managed_endpoint_ips = Some(usque_core::ManagedEndpointIps {
+            ipv4: Ipv4Addr::new(1, 1, 1, 42),
+            ipv6: Ipv6Addr::UNSPECIFIED,
+        });
+        let network = usque_core::SharedNetworkSettings {
             ip_policy: IpPolicy::PreferIpv6,
             ..Default::default()
         };
+        let profile = network.hydrate(&account);
         let plan = tunnel_plan_from_assignment(
             &profile,
             Ipv4Addr::new(172, 16, 0, 2),
@@ -341,14 +336,8 @@ mod ipv4_only_ingress_tests {
             true,
         );
         let ipv4_endpoint = profile.endpoint.ipv4_socket().to_string();
-        if verified_ingress.is_some() {
-            assert_eq!(plan.endpoint, ipv4_endpoint);
-            assert_eq!(plan.endpoint_candidates, [ipv4_endpoint]);
-        } else {
-            let ipv6_endpoint = profile.endpoint.ipv6_socket().to_string();
-            assert_eq!(plan.endpoint, ipv6_endpoint);
-            assert_eq!(plan.endpoint_candidates, [ipv4_endpoint, ipv6_endpoint]);
-        }
+        assert_eq!(plan.endpoint, ipv4_endpoint);
+        assert_eq!(plan.endpoint_candidates, [ipv4_endpoint]);
         assert_eq!(plan.assigned_ipv4, "172.16.0.2/32");
         assert_eq!(plan.assigned_ipv6, "2001:db8::2/128");
         assert_eq!(

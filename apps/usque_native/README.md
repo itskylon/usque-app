@@ -83,7 +83,7 @@ cd apps/usque_native
 
 - 常规构建会使用仓库里的 Rust 源码，不需要 Flutter 或已安装的 Usque。
 - 可执行 `USQUE_APP="/Applications/Usque Native.app" ./build.sh dmg` 复用已安装应用的引擎与 agent。请仅指定可信且已包含所需功能的构建，版本号相同也可能缺少新的引擎接口。脚本会校验 arm64 架构、签名完整性与复制前后的二进制一致性。
-- 从源码构建时，IPv4 单栈入口兼容逻辑需要在编译前设置 `USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS`。仅使用组织确认的 IPv4 地址。常规双栈注册无需配置此变量。不要把组织地址、登录回调或账号配置提交到仓库。
+- Zero Trust 单栈入口取自 Cloudflare 注册响应。Usque 会校验组织身份、对端公钥和公网 IPv4 地址。入口变更后重新登录该组织即可更新，无需指定编译参数。不要把组织地址、登录回调或账号配置提交到仓库。
 
 默认输出目录为 `build/`，可用 `OUTPUT_DIR` 覆盖。产物使用本地临时签名，未经 Apple 公证。磁盘映像会在打包后自动校验。
 

@@ -627,6 +627,10 @@ pub struct Profile {
     /// so switching endpoints inside a subscription never causes scene drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_endpoint: Option<crate::endpoint_subscriptions::SubscriptionEndpoint>,
+    /// Rebuilt from the account on hydration. A client-supplied endpoint or
+    /// subscription must never opt itself into single-stack Zero Trust.
+    #[serde(skip)]
+    pub registered_zero_trust_ipv4: Option<Ipv4Addr>,
     /// Selects the physical address family used to reach the MASQUE endpoint.
     /// It never restricts IPv4 or IPv6 payloads carried inside CONNECT-IP.
     pub ip_policy: IpPolicy,
@@ -677,6 +681,7 @@ impl Default for Profile {
             masque_connections: default_masque_connections(),
             endpoint: EndpointSettings::default(),
             subscription_endpoint: None,
+            registered_zero_trust_ipv4: None,
             ip_policy: IpPolicy::Auto,
             mtu: DEFAULT_MTU,
             dns_mode: DnsMode::Tunnel,
@@ -701,11 +706,23 @@ impl Default for Profile {
 }
 
 impl Profile {
+    fn uses_registered_ipv4_only_ingress(&self) -> bool {
+        self.registered_zero_trust_ipv4 == Some(self.endpoint.ipv4)
+            && self.endpoint.ipv6.is_unspecified()
+            && self.endpoint.selection == EndpointSelection::Custom
+            && self.endpoint.subscription_id.is_none()
+            && self.subscription_endpoint.is_none()
+            && self.endpoint.preset_region.is_none()
+    }
+
+    pub fn matches_zero_trust_ingress(&self) -> bool {
+        ManagedEndpointIps::from_endpoint(&self.endpoint).matches_zero_trust_contract()
+            && (!self.endpoint.ipv6.is_unspecified() || self.uses_registered_ipv4_only_ingress())
+    }
+
     /// Selects the physical ingress family without changing the stored policy.
     pub fn endpoint_ip_policy(&self) -> IpPolicy {
-        if self.endpoint.has_verified_ipv4_only_zero_trust_ingress()
-            && self.ip_policy != IpPolicy::Ipv6Only
-        {
+        if self.uses_registered_ipv4_only_ingress() && self.ip_policy != IpPolicy::Ipv6Only {
             return IpPolicy::Ipv4Only;
         }
         self.ip_policy
@@ -763,9 +780,7 @@ impl Profile {
                 .map_err(|_| ConfigError::InvalidEndpointSubscription)?;
         }
         self.endpoint.validate()?;
-        if self.endpoint.has_verified_ipv4_only_zero_trust_ingress()
-            && self.ip_policy == IpPolicy::Ipv6Only
-        {
+        if self.uses_registered_ipv4_only_ingress() && self.ip_policy == IpPolicy::Ipv6Only {
             return Err(ConfigError::MissingZeroTrustIpv6Endpoint);
         }
         if self.endpoint.preset_region.is_some()
@@ -1387,30 +1402,12 @@ impl Default for EndpointSettings {
     }
 }
 
-/// Build-time opt-in for a single IPv4-only ingress verified by the build operator.
-/// Without it, enrollment still requires the standard dual-stack ranges.
-pub(crate) fn verified_zero_trust_ipv4_only_ingress() -> Option<Ipv4Addr> {
-    let ipv4 = option_env!("USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS")?
-        .parse::<Ipv4Addr>()
-        .ok()?;
-    (!ipv4.is_unspecified()).then_some(ipv4)
-}
-
 impl EndpointSettings {
-    fn has_verified_ipv4_only_zero_trust_ingress(&self) -> bool {
-        self.selection == EndpointSelection::Custom
-            && self.subscription_id.is_none()
-            && self.preset_region.is_none()
-            && Some(self.ipv4) == verified_zero_trust_ipv4_only_ingress()
-            && self.ipv6.is_unspecified()
-    }
-
     pub fn is_zero_trust_managed(&self) -> bool {
         self.sni
             .eq_ignore_ascii_case("zt-masque.cloudflareclient.com")
             || self.ipv4.octets()[..3] == [162, 159, 197]
             || self.ipv6.segments()[..3] == [0x2606, 0x4700, 0x0102]
-            || self.has_verified_ipv4_only_zero_trust_ingress()
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {

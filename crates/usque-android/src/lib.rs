@@ -1101,7 +1101,7 @@ pub(crate) fn record_config_dir(dir: &std::path::Path) {
 }
 
 fn hydrate_android_profile(profile: &mut Profile) -> Result<(), String> {
-    if profile.endpoint.subscription_id.is_none() {
+    if profile.endpoint.subscription_id.is_none() && !profile.endpoint.ipv6.is_unspecified() {
         profile.subscription_endpoint = None;
         return Ok(());
     }
@@ -1790,6 +1790,7 @@ fn android_profile_to_core(source: AndroidProfile) -> Result<Profile, String> {
         direct_dns,
         warp_dns,
         subscription_endpoint: None,
+        registered_zero_trust_ipv4: None,
         proxy: ProxySettings {
             socks5_listeners: source.proxy.socks5_listeners.unwrap_or_else(|| {
                 vec![

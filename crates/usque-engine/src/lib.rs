@@ -6644,6 +6644,7 @@ fn profile_from_proto(source: v1::Profile) -> Result<Profile, ControlServiceErro
         warp_dns,
         vpn_gate: vpngate::settings_from_proto(source.vpn_gate)?,
         subscription_endpoint: None,
+        registered_zero_trust_ipv4: None,
     };
     profile.canonicalize_mode();
     profile

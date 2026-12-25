@@ -42,7 +42,7 @@ Run `./build.sh dmg` to create a disk image in `build/`. Local builds are ad hoc
 USQUE_APP="/Applications/Usque Native.app" ./build.sh app
 ```
 
-For a source build, set `USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS` to your organization's verified IPv4 address before compiling. Leave it unset for normal enrollment. This repository includes no organization-specific ingress value.
+For IPv4-only Zero Trust, Usque uses the public IPv4 address returned by Cloudflare after verifying the organization and the peer's public key. If the address changes, sign in to the organization again to update it without rebuilding.
 
 ## Connect
 

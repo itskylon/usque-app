@@ -132,6 +132,7 @@ impl SharedNetworkSettings {
 
     pub fn hydrate(&self, account: &Account) -> Profile {
         let mut endpoint = self.endpoint.clone();
+        let mut registered_zero_trust_ipv4 = None;
         if let Some(managed) = &account.managed_endpoint_ips {
             let managed = account
                 .zero_trust_endpoint_override
@@ -140,6 +141,14 @@ impl SharedNetworkSettings {
             endpoint.ipv4 = managed.ipv4;
             endpoint.ipv6 = managed.ipv6;
             endpoint.selection = super::EndpointSelection::Custom;
+            if account.zero_trust_endpoint_override.is_none()
+                && account.zero_trust_subscription_id.is_none()
+                && endpoint.preset_region.is_none()
+                && endpoint.subscription_id.is_none()
+                && managed.is_public_ipv4_only()
+            {
+                registered_zero_trust_ipv4 = Some(managed.ipv4);
+            }
             if let Some(sub_id) = account.zero_trust_subscription_id {
                 endpoint.subscription_id = Some(sub_id);
                 endpoint.preset_region = None;
@@ -157,6 +166,7 @@ impl SharedNetworkSettings {
             masque_connections: self.masque_connections,
             endpoint,
             subscription_endpoint: None,
+            registered_zero_trust_ipv4,
             ip_policy: self.ip_policy,
             mtu: self.mtu,
             dns_mode: self.dns_mode,

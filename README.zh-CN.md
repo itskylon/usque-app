@@ -42,7 +42,7 @@ open "build/Usque Native.app"
 USQUE_APP="/Applications/Usque Native.app" ./build.sh app
 ```
 
-若从源码构建且组织只提供 IPv4 入口，编译前需把 `USQUE_ZERO_TRUST_IPV4_ONLY_INGRESS` 设为组织已验证的 IPv4 地址。常规注册请留空。仓库没有内置组织专用入口。
+对于仅提供 IPv4 入口的 Zero Trust 组织，Usque 会校验组织身份和对端公钥，使用 Cloudflare 注册响应中的公网 IPv4 地址。入口变更后重新登录该组织即可更新，无需重新编译。
 
 ## 首次连接
 

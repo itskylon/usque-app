@@ -89,8 +89,7 @@ impl L4Runtime {
         if matches!(
             identity.provider.as_ref(),
             Some(usque_core::IdentityProvider::ZeroTrust { .. })
-        ) && !usque_core::ManagedEndpointIps::from_endpoint(&profile.endpoint)
-            .matches_zero_trust_contract()
+        ) && !profile.matches_zero_trust_ingress()
         {
             return Err(TransportError::InvalidIdentity);
         }

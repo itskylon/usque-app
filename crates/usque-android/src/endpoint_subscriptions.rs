@@ -215,10 +215,11 @@ pub(crate) fn hydrate_profile_in_dir(
     config: Option<&AppConfig>,
     profile: &mut Profile,
 ) -> Result<(), String> {
-    let Some(sub_id) = profile.endpoint.subscription_id else {
+    profile.registered_zero_trust_ipv4 = None;
+    if profile.endpoint.subscription_id.is_none() && !profile.endpoint.ipv6.is_unspecified() {
         profile.subscription_endpoint = None;
         return Ok(());
-    };
+    }
     let loaded_config;
     let config_ref = match config {
         Some(cfg) => cfg,
@@ -228,6 +229,16 @@ pub(crate) fn hydrate_profile_in_dir(
                 .map_err(|_| SubscriptionError::StorageUnavailable.code().to_owned())?;
             &loaded_config
         }
+    };
+    let Some(sub_id) = profile.endpoint.subscription_id else {
+        // The JNI profile is client input. Rebuild the single-stack marker
+        // only from this account's saved registration, as on desktop.
+        profile.subscription_endpoint = None;
+        profile.registered_zero_trust_ipv4 = config_ref
+            .runtime_profile(profile.id)
+            .and_then(|saved| saved.registered_zero_trust_ipv4)
+            .filter(|ip| *ip == profile.endpoint.ipv4);
+        return Ok(());
     };
     let tier = config_ref.account_tier(profile.id);
     let catalog = EndpointSubscriptionStore::in_directory(dir)
@@ -1594,6 +1605,35 @@ pub(crate) fn plan_requires_runtime_target(
 #[cfg(test)]
 mod tests {
     use usque_core::endpoint_subscriptions::SubscriptionRefreshInterval;
+
+    #[test]
+    fn zero_trust_ipv4_only_is_restored_from_the_same_saved_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        let id = config.active_profile_id.unwrap();
+        config.identity_bindings.insert(
+            id,
+            usque_core::IdentityProvider::zero_trust("example").unwrap(),
+        );
+        let ips = usque_core::ManagedEndpointIps {
+            ipv4: "1.1.1.42".parse().unwrap(),
+            ipv6: std::net::Ipv6Addr::UNSPECIFIED,
+        };
+        let saved = config.set_managed_endpoint_ips(id, ips.clone()).unwrap();
+        ConfigStore::new(dir.path().join("profiles-v2.json"))
+            .save(&config)
+            .unwrap();
+        let json = crate::android_profile_value(&saved, config.identity_bindings.get(&id), true);
+        let mut profile = crate::parse_android_profile(&json.to_string()).unwrap();
+        assert!(!profile.matches_zero_trust_ingress());
+        hydrate_profile_in_dir(dir.path(), None, &mut profile).unwrap();
+        assert!(profile.matches_zero_trust_ingress());
+        assert_eq!(profile.endpoint_ip_policy(), usque_core::IpPolicy::Ipv4Only);
+
+        config.account_mut(id).unwrap().zero_trust_endpoint_override = Some(ips);
+        hydrate_profile_in_dir(dir.path(), Some(&config), &mut profile).unwrap();
+        assert!(!profile.matches_zero_trust_ingress());
+    }
 
     #[test]
     fn retrying_an_unbind_applies_the_saved_fallback_to_the_same_session() {
